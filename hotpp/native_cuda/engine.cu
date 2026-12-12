@@ -11,6 +11,7 @@
 #include "packed_linear.cuh"
 #include "exact_radial.cuh"
 #include <cub/device/device_scan.cuh>
+#include <cub/device/device_radix_sort.cuh>
 #include <algorithm>
 #include <cassert>
 #include <memory>
@@ -61,8 +62,34 @@ __device__ float3 displacement(Geometry64 wide,int i,int j,int e) {
     const double *a=wide.positions+3*i, *b=wide.positions+3*j, *t=wide.offsets+3*e;
     return make_float3(float(b[0]+t[0]-a[0]),float(b[1]+t[1]-a[1]),float(b[2]+t[2]-a[2]));
 }
+// Z-order work permutation. Only scheduling changes with these keys.
+__device__ unsigned dilate(unsigned x) {
+    x &= 0x3ff;
+    x=(x^(x<<16)) & 0x030000FF;
+    x=(x^(x<<8)) & 0x0300F00F;
+    x=(x^(x<<4)) & 0x030C30C3;
+    return (x^(x<<2)) & 0x09249249;
+}
+__global__ void sort_keys(int n,Frame f,Geometry64 wide,unsigned* keys,int* row,float inv) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n)return;
+    const float3 pos=wide.positions ?
+        make_float3(wide.positions[3*i],wide.positions[3*i+1],wide.positions[3*i+2]) :
+        load3(f.positions,i);
+    keys[i]=dilate(__float2int_rd(pos.x*inv)) |
+                 (dilate(__float2int_rd(pos.y*inv))<<1) |
+                 (dilate(__float2int_rd(pos.z*inv))<<2);
+    row[i]=i;
+}
+__global__ void permute(int n,const int* row,int* rank,const int64_t* z,int64_t* sorted) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n)return;
+    const int atom=row[i];
+    rank[atom]=i;
+    sorted[i]=z[atom];
+}
 template<bool Shared, bool Wide>
-__global__ void histogram(Geometry g, Frame f, Radial grid, Geometry64 wide) {
+__global__ void histogram(Geometry g, Frame f, Radial grid, Geometry64 wide, const int* rank) {
     const int e = blockIdx.x*blockDim.x + threadIdx.x;
     if (e >= g.e) return;
     const int64_t src = f.src[e];
@@ -71,9 +98,12 @@ __global__ void histogram(Geometry g, Frame f, Radial grid, Geometry64 wide) {
     if (src == INT64_MIN) { g.i[e] = -1; return; }
     const int64_t dst = f.dst[e];
     assert(src >= 0 && src < g.n && dst >= 0 && dst < g.n);
-    const int i = g.i[e] = src, j = g.j[e] = dst;
+    const int i=src, j=dst;
+    const int ri=rank ? rank[i] : i, rj=rank ? rank[j] : j;
+    g.i[e]=ri;
+    g.j[e]=rj;
     reinterpret_cast<int2*>(g.grad)[e] =
-        make_int2(atomicAdd(g.ip+i,1), atomicAdd(g.jp+j,1));
+        make_int2(atomicAdd(g.ip+ri,1), atomicAdd(g.jp+rj,1));
     float3 dr;
     if constexpr(Wide) {
         dr=transform(displacement(wide,i,j,e),f.scaling);
@@ -101,6 +131,64 @@ __global__ void reorder(Geometry g) {
     g.io[g.ip[g.i[e]]+slot.x]=e;
     g.jo[g.jp[g.j[e]]+slot.y]=e;
 }
+
+// Each output interval starts at the center-CSR position, not at a
+// global counter. The lists are additional views: neither CSR, edge ID,
+// direction nor source index is overwritten. Include every retained edge,
+// even outside cutoff; consumers apply their usual distance guard.
+//
+// One block owns a group of consecutive centers. Half-full hash segments
+// bound the number of probes, even for a pathological row. Repeated images
+// share features but retain separate links. Different segments may produce
+// separate lists for the same source.
+__global__ void build_columns(Geometry g) {
+    constexpr int HashBits=11, Slots=1<<HashBits, Capacity=Slots/2;
+    __shared__ int tag[Slots], top[Slots], occupied[Capacity], size;
+    const int block=blockIdx.x, t=threadIdx.x;
+    const int start=block*Geometry::centers, last=min(g.n,start+Geometry::centers);
+    const int a=g.ip[start], end=g.ip[last];
+    if(a>=end) {
+        if(t==0) g.groups[block]=0;
+        return;
+    }
+    constexpr int span=Capacity;
+    int count=0;
+    for(int base=a;base<end;base+=span) {
+        const int stop=min(end,base+span);
+        if(t==0) size=0;
+        for(int h=t;h<Slots;h+=blockDim.x) {
+            tag[h]=-1;
+            top[h]=-1;
+        }
+        __syncthreads();
+        for(int pos=base+t;pos<stop;pos+=blockDim.x) {
+            const int e=g.io[pos];
+            const int j=g.j[e];
+            int h=(unsigned(j)*0x9e3779b9u)>>(32-HashBits);
+            for(;;) {
+                const int old=atomicCAS(tag+h,-1,j);
+                if(old<0) {
+                    const int k=atomicAdd(&size,1);
+                    occupied[k]=h;
+                    break;
+                }
+                if(old==j) break;
+                h=(h+1)&(Slots-1);
+            }
+            // The slot is initialized prior to any key claims. Another
+            // edge may safely push before the winning claimant does.
+            g.next[e]=atomicExch(top+h,e);
+        }
+        __syncthreads();
+        const int used=size;
+        for(int k=t;k<used;k+=blockDim.x)
+            g.heads[a+count+k]=top[occupied[k]];
+        count+=used;
+        if(stop<end) __syncthreads();
+    }
+    if(t==0) g.groups[block]=count;
+}
+
 __global__ void embed(int n, int c, int nz, const int64_t* z, const float* table, float* state) {
     const int t=blockIdx.x*blockDim.x+threadIdx.x;
     if(t >= n*c) return;
@@ -137,7 +225,9 @@ template<bool strain>
 __global__ void chain(Geometry g, Frame f, double* virial, Geometry64 wide) {
     const int e=blockIdx.x*blockDim.x+threadIdx.x;
     if (e >= g.e || g.i[e]<0) return;
-    const int i=g.i[e],j=g.j[e];
+    // Features use internal ranks. Positions, forces and virials always
+    // use the original endpoints of this physical edge.
+    const int i=f.src[e],j=f.dst[e];
     float4 u=g.du[e], a=g.grad[e];
     const float dot=u.x*a.x+u.y*a.y+u.z*a.z;
     float dr[3] = {(a.x-dot*u.x)/u.w+a.w*u.x,
@@ -213,6 +303,11 @@ struct Launch {
     PackedMatrices matrices;
     Geometry64 wide{};
     Geometry g;
+    bool grouped=false;
+    unsigned *keys=nullptr,*sorted_keys=nullptr;
+    int *rank=nullptr,*rows=nullptr,*sorted_rows=nullptr;
+    int64_t *sorted=nullptr;
+    size_t sort_size=0;
     const ExactRadial *networks=nullptr;
     const Potential *packed=nullptr;
     // Standard ABI callers supply [interval,coefficient,rank,channel].
@@ -238,7 +333,21 @@ struct Launch {
                 tables[l]=a.get<float4>(size_t(packed->layers[l].radial.origin+1)*3*c);
         }
         if(!ptr) check(cub::DeviceScan::ExclusiveSum(nullptr,scan_size,g.ip,g.ip,n+1));
-        scan=a.get<char>(scan_size);
+        if(grouped) {
+            const int groups=(n-1)/Geometry::centers+1;
+            g.heads=a.get<int>(e);
+            g.next=a.get<int>(e);
+            g.groups=a.get<int>(groups);
+            keys=a.get<unsigned>(n);
+            sorted_keys=a.get<unsigned>(n);
+            rows=a.get<int>(n);
+            sorted_rows=a.get<int>(n);
+            sorted=a.get<int64_t>(n);
+            rank=a.get<int>(n);
+            if(!ptr) check(cub::DeviceRadixSort::SortPairs(nullptr,sort_size,keys,sorted_keys,
+                                                          rows,sorted_rows,n,0,30));
+        }
+        scan=a.get<char>(std::max(scan_size,sort_size));
         blas=a.get<char>(blas_size);
         virial=a.get<double>(9);
         const size_t nc=size_t(n)*c;
@@ -276,11 +385,18 @@ struct Launch {
         if(f.scaling) check(cudaMemsetAsync(virial,0,9*sizeof(double),s));
         check(cudaMemsetAsync(g.ip,0,(n+1)*sizeof(int),s));
         check(cudaMemsetAsync(g.jp,0,(n+1)*sizeof(int),s));
+        if(rank) {
+            const float inv=3.f/p.layers[0].radial.cutoff;
+            sort_keys<<<blocks(n),B,0,s>>>(n,f,wide,keys,rows,inv);
+            check(cub::DeviceRadixSort::SortPairs(scan,sort_size,keys,sorted_keys,rows,sorted_rows,n,0,30,s));
+            permute<<<blocks(n),B,0,s>>>(n,sorted_rows,rank,f.species,sorted);
+            f.species=sorted;
+        }
         auto geometry=[&](auto shared) {
             constexpr bool reuse=decltype(shared)::value;
             const Radial r=p.layers[0].radial;
-            if(wide.positions) histogram<reuse,true><<<blocks(g.e),B,0,s>>>(g,f,r,wide);
-            else histogram<reuse,false><<<blocks(g.e),B,0,s>>>(g,f,r,wide);
+            if(wide.positions) histogram<reuse,true><<<blocks(g.e),B,0,s>>>(g,f,r,wide,rank);
+            else histogram<reuse,false><<<blocks(g.e),B,0,s>>>(g,f,r,wide,rank);
         };
         if(packed) geometry(std::true_type{});
         else geometry(std::false_type{});
@@ -288,6 +404,10 @@ struct Launch {
             check(cub::DeviceScan::ExclusiveSum(scan,scan_size,counts,counts,n+1,s));
         }
         reorder<<<blocks(g.e),B,0,s>>>(g);
+        if(grouped) {
+            const int groups=(n-1)/Geometry::centers+1;
+            build_columns<<<groups,B,0,s>>>(g);
+        }
         embed<<<blocks(n*c),B,0,s>>>(n,c,p.elements,f.species,p.embedding,state[0]);
 
         // Rank arrays are [atom, component, path, channel]. Only body blocks
@@ -438,6 +558,9 @@ static const char *prepare_impl(const Potential* p, const Frame* f, int n, int e
                 if (pmap.reverse.hi || pmap.forward.hi || pmap.forward.n!=64 ||
                     pmap.forward.k!=(q ? 256 : 192)) run.compact=false;
             }
+        // Graph shape chooses a schedule. Occupancy and grouping are rebuilt
+        // on-device for every frame, even if the edge capacity is unchanged.
+        run.grouped=run.compact && e>=24*n;
         run.matrices.collect(*p,run.derivatives);
         *bytes=run.layout(nullptr,n,e,p->width,p->count);
         check(cudaMalloc(&engine->workspace,*bytes));

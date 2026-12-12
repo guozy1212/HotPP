@@ -543,3 +543,63 @@ def test_native_coordinate_and_cell_finite_differences(compensated):
     center = _check(runtime(_device(frame)), reference, frame)
     _finite_differences(atoms, center,
                         lambda data: runtime(_device(data))["energy_p"].item(), fp32=True)
+
+
+@_GPU
+def test_native_grouped_sources_split_images_and_replay(runtime_factory):
+    """Cross a 1024-edge hash segment, then reuse its graph after relabeling."""
+    reference, make = runtime_factory
+    n = 2051
+    engine = make(24*n, compensated=False)
+    assert engine._weights.vector_tables
+    rng = torch.Generator().manual_seed(735)
+    # Keep two centers close in spatial order and a distinct active triplet
+    # at the opposite end. The other atoms expose stale or permuted forces.
+    axis = torch.arange(13, dtype=torch.float64)
+    xyz = torch.cartesian_prod(axis, axis, axis)[:n]*7 + 12
+    xyz[:2] = torch.tensor([[1., 1., 1.], [1.125, 1.125, 1.]])
+    sources = torch.arange(2, 19)
+    pos = sources.double()
+    xyz[sources, 0] = 5.125 + (pos-2)/64
+    xyz[sources, 1] = 1. + (pos-10)/16
+    xyz[sources, 2] = 1. + (pos%3)/32
+    xyz[-3:] = torch.tensor([[112., 112., 112.], [114., 112.5, 112.],
+                             [112., 114.5, 112.75]])
+    species = torch.where(torch.arange(n)%3 == 0, 7, 31)
+    for radius in (32, 0):
+        # Give each source 65 distinct images at center zero. All 1105
+        # edges lie inside cutoff, so even this one row needs two segments.
+        images = torch.arange(-radius, radius+1, dtype=torch.float64)/32
+        j = torch.cat((sources.repeat_interleave(len(images)), sources,
+                       torch.tensor([n-2, n-1, n-1])))
+        i = torch.cat((torch.zeros(len(sources)*len(images), dtype=torch.long),
+                       torch.ones_like(sources), torch.tensor([n-3, n-3, n-2])))
+        shift = xyz.new_zeros(len(i), 3)
+        shift[:len(sources)*len(images), 2] = images.repeat(len(sources))
+        assert ((i == 0).sum() > 1024) == (radius > 0)
+        assert torch.linalg.vector_norm(xyz[j] + shift - xyz[i], dim=1).max() < 5.
+        # Both directions, arbitrary edge order and a fresh input atom order.
+        perm = torch.randperm(n, generator=rng)
+        dest = perm.argsort()
+        edges = torch.randperm(2*len(i), generator=rng)
+        frame = dict(atomic_number=species[perm], coordinate=xyz[perm],
+                     idx_i=dest[torch.cat((i, j))[edges]],
+                     idx_j=dest[torch.cat((j, i))[edges]],
+                     offset=torch.cat((shift, -shift))[edges],
+                     n_atoms=torch.tensor([n]), batch=torch.zeros(n, dtype=torch.long),
+                     scaling=torch.eye(3, dtype=torch.float64)[None],
+                     volume=xyz.new_tensor([128.**3]))
+        expected = _oracle(reference, frame)
+        inputs = {k: (t.float() if t.is_floating_point() else t).cuda()
+                  for k, t in frame.items()}
+        actual = _check(engine(inputs), expected, frame)
+        assert engine.captures == 1 and engine.capacity == 24*n
+        for key in ("forces", "virial"):
+            assert torch.isfinite(actual[key]).all()
+            assert (actual[key] - expected[key]).norm() < .01 * expected[key].norm()
+        # Check each active region separately in its original input slots.
+        for ids in (dest[:19], dest[-3:]):
+            force = expected["forces"][ids]
+            assert 1e-8 < force.abs().max() < 100.
+            assert (actual["forces"][ids] - force).norm() < .01 * force.norm()
+        assert torch.count_nonzero(actual["forces"][dest[19:-3]]) == 0

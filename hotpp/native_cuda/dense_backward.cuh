@@ -50,13 +50,14 @@ __device__ __forceinline__ float reduce4(float x,float y,float z,float d,int lan
     return v+__shfl_xor_sync(full,v,16);
 }
 
-// Stream one row of T through the VJP. Start scattering before forming
-// the other rows, so no full per-edge feature cotangent has to stay live.
-__device__ __forceinline__ float edge(Input x,Output dx,int j,int c,float4 u,const Compact& a,const Factors& f) {
+// The direct path scatters each row as soon as it is ready. A warp sharing
+// x over several centers keeps the very same derivatives in registers.
+template<bool Grouped>
+__device__ __forceinline__ float edge(const Features& x,Output dx,int j,int c,float4 u,
+                                      const Compact& a,const Factors& f,Features* local=nullptr) {
     const size_t base=size_t(j)*C;
-    const float s=__ldg(x.s+base+c);
-    const float *v=x.v+base*3+c;
-    const float vec[3]={__ldg(v),__ldg(v+C),__ldg(v+2*C)};
+    const float s=x.s;
+    const float* vec=x.v;
     const float dir[3]={u.x,u.y,u.z};
     const float p=dot3(vec,dir);
     const float lu=dot3(a.l,dir),nu=dot3(a.n,dir);
@@ -65,7 +66,9 @@ __device__ __forceinline__ float edge(Input x,Output dx,int j,int c,float4 u,con
                        a.r02*u.x+a.r12*u.y+a.r22*u.z};
     const float uru=.5f*dot3(ru,dir);
     const float f0=f.f[0],f1=f.f[1],f2=f.f[2];
-    atomicAdd(dx.s+base+c,a.a*f0 + lu*f1 + uru*f2);
+    const float ds=a.a*f0 + lu*f1 + uru*f2;
+    if constexpr(Grouped) local->s=__fadd_rn(local->s,ds);
+    else atomicAdd(dx.s+base+c,ds);
     float df0=a.a*s + dot3(a.m,vec);
     float df1=s*lu,df2=s*uru + p*nu;
     float du[3];
@@ -73,18 +76,21 @@ __device__ __forceinline__ float edge(Input x,Output dx,int j,int c,float4 u,con
     for(int b=0;b<3;++b) du[b]=(s*f1)*a.l[b]+f2*(s*ru[b]+p*a.n[b]+nu*vec[b]);
     #pragma unroll
     for(int k=0;k<3;++k) {
-        const float *src=x.t+9*base+3*k*C+c;
-        const float row[3]={__ldg(src),__ldg(src+C),__ldg(src+2*C)};
+        const float* row=x.t[k];
         const float q=dot3(row,dir);
         const float wu=dot3(a.w[k],dir),hu=dot3(a.h[k],dir);
         const float dq=f1*a.o[k]+f2*hu;
-        atomicAdd(dx.v+3*base+k*C+c,f0*a.m[k]+f1*wu+(f2*nu)*dir[k]);
+        const float dv=f0*a.m[k]+f1*wu+(f2*nu)*dir[k];
+        if constexpr(Grouped) local->v[k]=__fadd_rn(local->v[k],dv);
+        else atomicAdd(dx.v+3*base+k*C+c,dv);
         df0+=dot3(a.z[k],row);
         df1+=vec[k]*wu+a.o[k]*q;
         df2+=q*hu;
         #pragma unroll
         for(int b=0;b<3;++b) {
-            atomicAdd(dx.t+9*base+(3*k+b)*C+c,f0*a.z[k][b]+dq*dir[b]);
+            const float dt=f0*a.z[k][b]+dq*dir[b];
+            if constexpr(Grouped) local->t[k][b]=__fadd_rn(local->t[k][b],dt);
+            else atomicAdd(dx.t+9*base+(3*k+b)*C+c,dt);
             du[b]+=(f1*vec[k])*a.w[k][b]+(f2*q)*a.h[k][b]+dq*row[b];
         }
     }
@@ -257,7 +263,7 @@ __global__ void pipelined_vjp(Geometry g,Radial r,LayerData data) {
             if(k+1<count) queued=read_coefficients<C>(coeff+next.id.z,c);
             if(m.id.x>=0) {
                 const Factors f=evaluate_cubic<true>(r,current,m.u.w,m.gate);
-                const float sum=edge(data.x,data.dx,m.id.y,c,m.u,a,f);
+                const float sum=edge<false>(read_x<Body,C>(data.x,m.id.y,c),data.dx,m.id.y,c,m.u,a,f);
                 if(lane<4)atomicAdd(reinterpret_cast<float*>(g.grad+m.id.x)+lane,sum);
             }
             m=next;
@@ -312,7 +318,7 @@ __global__ void body_vjp(Geometry g,Radial r,LayerData data){
             auto v=broadcast(strip,k);
             if(unsigned(v.j)<unsigned(g.n)){
                 const Factors f=lookup<64,true,Shared>(r,v.u.w,c,v.e,g.points);
-                float sum=edge(data.x,data.dx,v.j,c,v.u,a,f);
+                float sum=edge<false>(read_x<Body,C>(data.x,v.j,c),data.dx,v.j,c,v.u,a,f);
                 if constexpr(Tiled) tile.put(k,c,v.e,sum);
                 else if(lane<4) atomicAdd(reinterpret_cast<float*>(g.grad+v.e)+lane,sum);
             } else if constexpr(Tiled) {
@@ -326,6 +332,8 @@ __global__ void body_vjp(Geometry g,Radial r,LayerData data){
         }
     }
 }
+
+#include "grouped_backward.cuh"
 }
 } // namespace
 
@@ -356,7 +364,11 @@ bool dense_message_backward(const Geometry& g, const Radial& r, const Layer& lay
     for(int a=0,count=1;a<3;++a,count*=3)
         if(cudaMemsetAsync(dx[a],0,sizeof(float)*size_t(g.n)*C*count,stream)!=cudaSuccess)
             throw std::runtime_error("Cannot initialize dense feature adjoints");
-    if(g.e<16*g.n)body_vjp<true,true><<<g.n,C,0,stream>>>(g,r,p);
+    if(g.heads) {
+        constexpr int G=Geometry::centers;
+        const int blocks=2*((g.n-1)/G+1);
+        grouped_vjp<<<blocks,32*G,0,stream>>>(g,r,p);
+    } else if(g.e<16*g.n)body_vjp<true,true><<<g.n,C,0,stream>>>(g,r,p);
     else if(g.points)pipelined_vjp<<<g.n,C,0,stream>>>(g,r,p);
     else body_vjp<false><<<g.n,C,0,stream>>>(g,r,p);
     const auto error=cudaPeekAtLastError();
