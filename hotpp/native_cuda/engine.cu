@@ -7,6 +7,7 @@
 #endif
 #include "engine.h"
 #include "projection.cuh"
+#include "channels64.cuh"
 #include "packed_linear.cuh"
 #include "exact_radial.cuh"
 #include <cub/device/device_scan.cuh>
@@ -319,6 +320,8 @@ struct Launch {
                 const size_t offset=size_t(start)*d*c;
                 float* target=a.z[q]+offset;
                 float* dst=state[q]+offset;
+                if(kind==0 && c==64 && channels64::start_fuse(b,q,count,g.points!=nullptr,
+                    input,derivatives ? target : nullptr,dst,s)) return;
                 if(kind==1 && projection::apply(b,q,count,input,derivatives ? target : nullptr,dst,s))
                     return;
                 matrices.apply(h,s,b.projection[q].forward,count*d,input,target,false);
@@ -326,8 +329,9 @@ struct Launch {
                          b.gate_weight[q],b.gate_bias[q],nullptr,dst);
             };
             if(!back) {
-                for(int q=0;q<(kind==0 ? 1 : 3);q++)
-                    matrices.apply(h,s,b.channel[q].forward,n*components[q],state[q],a.x[q],false);
+                if(c!=64 || !channels64::channels(b,n,kind,false,state,a.x,s))
+                    for(int q=0;q<(kind==0 ? 1 : 3);q++)
+                        matrices.apply(h,s,b.channel[q].forward,n*components[q],state[q],a.x[q],false);
                 if (compact && kind==1) {
                     // The tape keeps x for all source atoms. Reuse the same
                     // small path range for each tile once its gates are done.
@@ -358,6 +362,8 @@ struct Launch {
             if(!fused) {
                 for(int q=0;q<outputs;++q) {
                     const int d=components[q];
+                    if(kind==0 && c==64 && channels64::start_grad(b,q,n,a.z[q],state[q],y[q],s))
+                        continue;
                     activate(s,n,c,d,a.z[q],nullptr,b.gate_weight[q],b.gate_bias[q],
                              state[q],a.z[q]);
                     matrices.apply(h,s,b.projection[q].reverse,n*d,a.z[q],y[q],false);
@@ -366,8 +372,9 @@ struct Launch {
             }
             // The residual carries the previous adjoint, except for ranks
             // absent at the readout. The embedding has no spatial gradient.
-            if(kind) for(int q=0;q<3;q++)
-                matrices.apply(h,s,b.channel[q].reverse,n*components[q],dx[q],state[q],kind!=2 || !q);
+            if(kind && (c!=64 || !channels64::channels(b,n,kind,true,dx,state,s)))
+                for(int q=0;q<3;q++)
+                    matrices.apply(h,s,b.channel[q].reverse,n*components[q],dx[q],state[q],kind!=2 || !q);
         };
         for(int l=0;l<p.count;l++) pass(l,false);
         matrices.apply(h,s,p.readout.forward,n,state[0],paths,false);

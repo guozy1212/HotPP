@@ -235,6 +235,29 @@ def test_native_bad_table_fails_before_packing(runtime_factory):
 
 
 @_GPU
+def test_native_long_row_prefetch_and_cutoff(runtime_factory):
+    """Decode more than one strip and skip retained, inactive edge payloads."""
+    reference, make = runtime_factory
+    rng = np.random.default_rng(3078)
+    grid = np.indices((4, 4, 4)).reshape(3, -1).T
+    atoms = Atoms(numbers=rng.choice([7, 31], len(grid)),
+                  positions=grid*1.75 + rng.normal(0., .015, grid.shape),
+                  cell=np.eye(3)*7., pbc=True)
+    frame = batch(atoms)
+    assert torch.bincount(frame["idx_i"]).min() > 64
+    rt = make(1)
+    for scale in (1., 1.05, 1.):
+        data = fresh(frame)
+        data["scaling"] *= scale
+        dr = (data["coordinate"][data["idx_j"]] + data["offset"]
+              - data["coordinate"][data["idx_i"]]) * scale
+        if scale > 1.:
+            assert (torch.linalg.vector_norm(dr, dim=1) >= 5.).any()
+        _check(rt(_device(data)), _oracle(reference, data), data)
+        assert rt.captures == 1
+
+
+@_GPU
 @pytest.mark.parametrize("spacing", [2.60, 3.70])
 def test_native_body_tile_boundary(runtime_factory, spacing):
     """The final five centers must read global sources, including periodic images."""

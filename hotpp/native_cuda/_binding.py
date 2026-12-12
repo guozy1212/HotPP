@@ -70,7 +70,7 @@ def library(arch):
     files = [root / f for f in ("engine.cu", "messages.cu", "linear.cu", "engine.h", "abi.h",
                                 "exact_radial.cuh", "packed_linear.cuh",
                                 "dense_backward.cuh", "dense_forward.cuh",
-                                "projection.cuh", "endpoints.cuh")]
+                                "projection.cuh", "endpoints.cuh", "channels64.cuh")]
     args = [nvcc, "-O3", "-std=c++17", f"-arch=sm_{arch}", "-Xcompiler=-fPIC",
             "--shared", *(str(p) for p in files[:3]), "-lcublas"]
     digest = hashlib.sha256(subprocess.check_output([nvcc, "--version"]))

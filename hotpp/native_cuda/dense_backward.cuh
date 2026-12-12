@@ -186,6 +186,85 @@ __device__ __forceinline__ Adjoint project(
     return g;
 }
 
+struct Neighbor {
+    // The fourth coordinate is the fraction within the radial interval.
+    int4 id;
+    float4 u;
+    RadialPoint gate;
+};
+
+// The first descriptor group is prepared in parallel with activation_grad.
+// Subsequent groups only occur for centers with more than 64 neighbours.
+struct Neighbors {
+    int4 id[C];
+    float4 u[C];
+    RadialPoint gate[C];
+
+    __device__ __forceinline__ void prepare(const Geometry& g,const Radial& r,
+                                            int pos,int end,int c) {
+        Neighbor a{};
+        a.id.x=-1;
+        if(pos<end) {
+            int e=g.io[pos];
+            if(unsigned(e)<unsigned(g.e)) {
+                const int j=g.j[e];
+                const float4 d=g.du[e];
+                if(unsigned(j)<unsigned(g.n) && d.w>=0.f && d.w<r.cutoff) {
+                    const float x=d.w*r.scale;
+                    const int left=min(int(x),r.origin-1);
+                    a.id=make_int4(e,j,left*3*C,0);
+                    a.u=make_float4(d.x,d.y,d.z,x-left);
+                    a.gate=g.points[e];
+                }
+            }
+        }
+        id[c]=a.id;
+        u[c]=a.u;
+        gate[c]=a.gate;
+    }
+    __device__ __forceinline__ Neighbor get(int k) const {
+        return {id[k],u[k],gate[k]};
+    }
+};
+
+// Share the decoded edge once per center and fetch the next set of
+// radial coefficients before evaluating the current one. An excluded
+// edge uses safe coefficient row zero and contributes no derivative.
+__global__ void pipelined_vjp(Geometry g,Radial r,LayerData data) {
+    __shared__ GateGrad dz;
+    __shared__ Neighbors neighbors;
+    const int i=blockIdx.x,c=threadIdx.x,lane=c&31;
+    const int begin=bound(g.ip[i],g.e),end=bound(g.ip[i+1],g.e);
+    if(begin>=end) return;
+    neighbors.prepare(g,r,begin+c,end,c);
+    activation_grad(data,i,c,dz);
+    __syncthreads();
+    const auto a=pack(project(data.weights,dz,c));
+    const auto* coeff=reinterpret_cast<const float4*>(r.table);
+    for(int base=begin;base<end;base+=C) {
+        if(base>begin) {
+            __syncthreads();
+            neighbors.prepare(g,r,base+c,end,c);
+            __syncthreads();
+        }
+        const int count=min(C,end-base);
+        auto m=neighbors.get(0);
+        auto queued=read_coefficients<C>(coeff+m.id.z,c);
+        #pragma unroll 1
+        for(int k=0;k<count;++k) {
+            const auto next=neighbors.get(min(k+1,count-1));
+            const auto current=queued;
+            if(k+1<count) queued=read_coefficients<C>(coeff+next.id.z,c);
+            if(m.id.x>=0) {
+                const Factors f=evaluate_cubic<true>(r,current,m.u.w,m.gate);
+                const float sum=edge(data.x,data.dx,m.id.y,c,m.u,a,f);
+                if(lane<4)atomicAdd(reinterpret_cast<float*>(g.grad+m.id.x)+lane,sum);
+            }
+            m=next;
+        }
+    }
+}
+
 // Each of the two warps reduces 32 channels into four lanes. Store one
 // result per warp, then add both to the geometry adjoint left by deeper
 // layers, once per edge. Each row tile needs a single barrier in the
@@ -278,7 +357,7 @@ bool dense_message_backward(const Geometry& g, const Radial& r, const Layer& lay
         if(cudaMemsetAsync(dx[a],0,sizeof(float)*size_t(g.n)*C*count,stream)!=cudaSuccess)
             throw std::runtime_error("Cannot initialize dense feature adjoints");
     if(g.e<16*g.n)body_vjp<true,true><<<g.n,C,0,stream>>>(g,r,p);
-    else if(g.points)body_vjp<true><<<g.n,C,0,stream>>>(g,r,p);
+    else if(g.points)pipelined_vjp<<<g.n,C,0,stream>>>(g,r,p);
     else body_vjp<false><<<g.n,C,0,stream>>>(g,r,p);
     const auto error=cudaPeekAtLastError();
     if(error!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(error));

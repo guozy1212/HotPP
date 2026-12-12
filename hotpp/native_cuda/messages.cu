@@ -18,13 +18,23 @@ __device__ __forceinline__ int bound(int index, int count) {
     return min(max(index, 0), count);
 }
 
-template<int C, bool Derivative>
-__device__ __forceinline__ Factors cubic(const Radial& r,const float4 *row,int c,
-                                        float t,RadialPoint point) {
+struct Coefficients { float4 data[3]; };
+
+template<int C>
+__device__ __forceinline__ Coefficients read_coefficients(const float4* row,int c) {
+    Coefficients coeff;
+    #pragma unroll
+    for(int k=0;k<3;k++) coeff.data[k]=__ldg(row+k*C+c);
+    return coeff;
+}
+
+template<bool Derivative>
+__device__ __forceinline__ Factors evaluate_cubic(const Radial& r,const Coefficients& coeff,
+                                                  float t,RadialPoint point) {
     Factors a = {};
     #pragma unroll
     for(int k=0;k<3;k++) {
-        const float4 v=__ldg(row+k*C+c);
+        const float4 v=coeff.data[k];
         const float value=v.x+t*(v.y+t*(v.z+t*v.w));
         a.f[k]=value*point.value;
         if constexpr (Derivative) {
@@ -33,6 +43,12 @@ __device__ __forceinline__ Factors cubic(const Radial& r,const float4 *row,int c
         }
     }
     return a;
+}
+
+template<int C, bool Derivative>
+__device__ __forceinline__ Factors cubic(const Radial& r,const float4* row,int c,
+                                         float t,RadialPoint point) {
+    return evaluate_cubic<Derivative>(r,read_coefficients<C>(row,c),t,point);
 }
 
 template<int C, bool Derivative, bool Shared>
