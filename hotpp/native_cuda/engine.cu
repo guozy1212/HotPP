@@ -452,6 +452,10 @@ struct Launch {
                 if(c!=64 || !channels64::channels(b,n,kind,false,state,a.x,s))
                     for(int q=0;q<(kind==0 ? 1 : 3);q++)
                         matrices.apply(h,s,b.channel[q].forward,n*components[q],state[q],a.x[q],false);
+                // A grouped body keeps its independent messages on-chip until
+                // all three projections, gates and residuals are complete.
+                if(grouped && kind==1 && grouped_message_forward(g,radial,b,a.x,a.z,state,s))
+                    return;
                 if (compact && kind==1) {
                     // The tape keeps x for all source atoms. Reuse the same
                     // small path range for each tile once its gates are done.

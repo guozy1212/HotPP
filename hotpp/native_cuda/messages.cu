@@ -516,3 +516,5 @@ void body_tile(const Geometry& g,const Radial& r,int first,int count,
     else
         dense_forward::body<<<2*count,128,0,stream>>>(rows,r,input,out);
 }
+
+#include "grouped_forward.cuh"

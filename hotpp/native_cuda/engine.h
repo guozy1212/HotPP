@@ -59,3 +59,9 @@ void hotpp_destroy(void *instance);
 // inputs, but write compact path rows beginning at zero.
 void body_tile(const Geometry&, const Radial&, int first, int count,
                const float* const* x, float* const* y, cudaStream_t);
+
+// Directly projects and activates shared messages. On an incompatible
+// layout no kernel is enqueued and the caller uses body_tile.
+bool grouped_message_forward(const Geometry&, const Radial&, const Layer&,
+                             const float* const* x, float* const* z,
+                             float* const* state, cudaStream_t);
