@@ -149,7 +149,21 @@ def _make_inference_variant(reference):
 
 @torch.compiler.disable
 def _prepare_strained_geometry(batch_data):
-    add_scaling(batch_data)
+    if "has_add_scaling" in batch_data:
+        return
+    scaling = batch_data["scaling"]
+    if scaling.shape[0] != 1:
+        add_scaling(batch_data)
+        return
+    # All atoms and periodic images share this strain. The backward pass
+    # contracts X.T @ dX directly instead of scattering E separate 3x3s.
+    matrix = scaling[0]
+    batch_data["coordinate"] = batch_data["coordinate"] @ matrix
+    if "cell" in batch_data:
+        batch_data["cell"] = batch_data["cell"] @ scaling
+    if "offset" in batch_data:
+        batch_data["offset"] = batch_data["offset"] @ matrix
+    batch_data["has_add_scaling"] = torch.tensor(True)
 
 
 @torch.compiler.disable
@@ -636,12 +650,16 @@ class PreparedInference:
                         capacity, dtype=model_batch["idx_i"].dtype,
                         device=model_batch["idx_i"].device,
                     ) % batch["coordinate"].shape[0]
-            padding_vector = model_batch["offset"].new_zeros((1, 3))
-            padding_vector[:, 0] = self.cutoff + 1
-            if any(p in self.properties for p in ("virial", "stress")):
-                padding_vector = padding_vector @ torch.linalg.inv(
-                    model_batch["scaling"].detach()[0]
-                )
+            if extra or self.staged_inputs:
+                padding_vector = model_batch["offset"].new_zeros((1, 3))
+                distance = self.cutoff + 1
+                if any(p in self.properties for p in ("virial", "stress")):
+                    # A dummy self-edge along x maps to the first row of S.
+                    # Only its length matters. Avoid a synchronizing inverse
+                    # and refresh the length on every dynamic strain change.
+                    row = model_batch["scaling"].detach()[0, 0]
+                    distance = distance / torch.linalg.vector_norm(row)
+                padding_vector[:, 0] = distance
             if extra:
                 for name in ("idx_i", "idx_j"):
                     indices = (
