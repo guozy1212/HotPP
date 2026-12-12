@@ -364,7 +364,7 @@ bool dense_message_backward(const Geometry& g, const Radial& r, const Layer& lay
     for(int a=0,count=1;a<3;++a,count*=3)
         if(cudaMemsetAsync(dx[a],0,sizeof(float)*size_t(g.n)*C*count,stream)!=cudaSuccess)
             throw std::runtime_error("Cannot initialize dense feature adjoints");
-    if(g.heads) {
+    if(g.ranges) {
         constexpr int G=Geometry::centers;
         const int blocks=2*((g.n-1)/G+1);
         grouped_vjp<<<blocks,32*G,0,stream>>>(g,r,p);

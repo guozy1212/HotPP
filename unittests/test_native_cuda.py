@@ -603,3 +603,96 @@ def test_native_grouped_sources_split_images_and_replay(runtime_factory):
             assert 1e-8 < force.abs().max() < 100.
             assert (actual["forces"][ids] - force).norm() < .01 * force.norm()
         assert torch.count_nonzero(actual["forces"][dest[19:-3]]) == 0
+
+
+@_GPU
+def test_native_grouped_large_candidate_list_and_replay(runtime_factory):
+    """Reuse the final layer's scratch even when the new index needs more space."""
+    reference, make = runtime_factory
+    n = 2051
+    grid = np.indices((13, 13, 13)).reshape(3, -1).T[:n]
+    positions = grid * 8. + 1.
+    positions[1] = positions[0] + [1., 1.25, .5]
+    positions[-1] = positions[-2] + [-1., -.5, 1.5]
+    atoms = Atoms(numbers=np.where(np.arange(n) % 3, 7, 31), positions=positions,
+                  cell=np.eye(3)*128., pbc=True)
+    small = batch(atoms)
+    assert len(small["idx_i"]) == 4
+    # Two int2 arrays for 240 candidates per atom need more than the
+    # final layer's 14*64 FP32 values per atom. Exercise the extra space.
+    # Add only distant pairs. Their exact contribution and derivative are
+    # zero, so the FP64 reference can omit these extra candidates.
+    i = torch.arange(n).repeat_interleave(120)
+    j = (i + torch.arange(2, 122).repeat(n)) % n
+    assert torch.linalg.vector_norm(small["coordinate"][j] - small["coordinate"][i], dim=-1).min() > 5.
+    large = dict(small)
+    large["idx_i"] = torch.cat((i, j, small["idx_i"]))
+    large["idx_j"] = torch.cat((j, i, small["idx_j"]))
+    large["offset"] = small["offset"].new_zeros(len(large["idx_i"]), 3)
+    rt = make(1, compensated=False)
+    for frame, delta in ((large, 0.), (small, .25), (large, -.125)):
+        current = small["coordinate"].clone()
+        current[1, 0] += delta
+        current[-1, 1] -= delta
+        physical = dict(small, coordinate=current)
+        inputs = dict(frame, coordinate=current)
+        expected = _oracle(reference, physical)
+        actual = _check(rt(_device(inputs)), expected, physical)
+        assert rt.captures == 1
+        for ids in ([0, 1], [n-2, n-1]):
+            force = expected["forces"][ids]
+            assert force.abs().max() > 1e-8
+            assert (actual["forces"][ids] - force).norm() < .01 * force.norm()
+        assert torch.count_nonzero(actual["forces"][2:-2]) == 0
+
+
+@_GPU
+def test_native_grouped_full_segment_length(runtime_factory):
+    """A single neighbor fills all 1024 slots of the encoded segment."""
+    reference, make = runtime_factory
+    n = 2051
+    xyz = torch.cartesian_prod(*([torch.arange(13, dtype=torch.float64)] * 3))[:n]*8 + 15
+    xyz[0] = torch.tensor([1., 1., 1.])
+    xyz[-1] = torch.tensor([5.4, 1.25, 1.])
+    engine = make(24*n, compensated=False)
+    for count in (1024, 1023, 1025):
+        i = torch.zeros(count, dtype=torch.long)
+        j = torch.full_like(i, n-1)
+        shift = xyz.new_zeros(count, 3)
+        shift[:, 2] = torch.linspace(-.5, .5, count, dtype=xyz.dtype)
+        frame = dict(atomic_number=torch.where(torch.arange(n) % 2 == 0, 7, 31),
+                     coordinate=xyz, idx_i=torch.cat((i, j)), idx_j=torch.cat((j, i)),
+                     offset=torch.cat((shift, -shift)), n_atoms=torch.tensor([n]),
+                     batch=torch.zeros(n, dtype=torch.long), scaling=torch.eye(3, dtype=xyz.dtype)[None],
+                     volume=xyz.new_tensor([128.**3]))
+        expected = _oracle(reference, frame)
+        actual = _check(engine(_device(frame)), expected, frame)
+        assert engine.captures == 1
+        assert expected["forces"].norm() > 1e-8
+        assert (actual["forces"] - expected["forces"]).norm() < .01 * expected["forces"].norm()
+
+
+@_GPU
+@pytest.mark.parametrize("unaligned", ["projection", "next_channel"])
+def test_native_compact_body_alignment_fallback(runtime_factory, unaligned):
+    """Leave room for exactly one 51-path center in the 4-atom 16N scratch."""
+    reference, make = runtime_factory
+    rt = make(1, compensated=False)
+    layers = rt._weights.layers
+    weight = (layers[1].projection[1] if unaligned == "projection"
+              else layers[2].channel[1]).reverse
+    source = next(t for t in rt._weights.storage if t.data_ptr() == weight.w)
+    storage = source.new_empty(source.numel() + 1)
+    storage[1:].copy_(source.flatten())
+    weight.w = storage[1:].data_ptr()
+    rt._weights.storage.append(storage)
+    assert weight.w % 16 == 4
+    atoms = Atoms(numbers=[7, 31, 7, 31], cell=np.eye(3)*11., pbc=True,
+                  positions=[[0., 0., 0.], [1.5, 1.8, 1.], [3., 0., 0.], [10., 2., 1.]])
+    for shift in (0., .1):
+        atoms.positions[1, 0] += shift
+        frame = batch(atoms)
+        expected = _oracle(reference, frame)
+        actual = _check(rt(_device(frame)), expected, frame)
+        assert rt.captures == 1
+        assert (actual["forces"] - expected["forces"]).norm() < .01 * expected["forces"].norm()

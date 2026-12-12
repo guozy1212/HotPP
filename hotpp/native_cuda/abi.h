@@ -11,10 +11,12 @@ struct Geometry {
     int *i, *j, *ip, *io, *jp, *jo;
     float4 *du, *grad;
     RadialPoint *points;
-    // Optional linked lists of physical edges with a common neighbor,
-    // within each tile of consecutive centers in the internal ordering.
-    static constexpr int centers=8;
-    int *heads=nullptr, *next=nullptr, *groups=nullptr;
+    // Ranges of edges with a common neighbor within each center tile.
+    // The low bits hold length-1, the rest hold the internal neighbor ID.
+    static constexpr int centers=8, segment_bits=10;
+    static constexpr int segment=1<<segment_bits;
+    int2 *ranges=nullptr, *members=nullptr;
+    int *groups=nullptr;
 };
 struct Radial {
     const float *table;

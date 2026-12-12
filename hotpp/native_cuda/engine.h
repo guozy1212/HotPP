@@ -60,8 +60,9 @@ void hotpp_destroy(void *instance);
 void body_tile(const Geometry&, const Radial&, int first, int count,
                const float* const* x, float* const* y, cudaStream_t);
 
-// Directly projects and activates shared messages. On an incompatible
-// layout no kernel is enqueued and the caller uses body_tile.
+// When possible, write the next layer's transformed features as well.
+// On false nothing was enqueued and the caller uses body_tile.
 bool grouped_message_forward(const Geometry&, const Radial&, const Layer&,
-                             const float* const* x, float* const* z,
-                             float* const* state, cudaStream_t);
+                             const float* const* x, float* const* z, float* const* state,
+                             const Layer& after, float* const* next_x, bool end,
+                             bool& prepared, cudaStream_t);

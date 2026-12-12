@@ -1,5 +1,5 @@
 // Included inside dense. Each block processes one half of the channels
-// for eight nearby centers. Each warp then owns a complete neighbor chain.
+// for eight nearby centers. Each warp then owns one neighbor's edge range.
 #pragma once
 
 __device__ __forceinline__ void scatter_features(Output out,int j,int c,const Features& d) {
@@ -59,21 +59,6 @@ union alignas(16) SharedRow {
 };
 static_assert(sizeof(SharedRow)==46*32*sizeof(float) && sizeof(SharedRow)*8<=48*1024);
 
-struct ChainHead { int e,j; };
-struct ChainLink { int i,next; float4 u; };
-
-__device__ __forceinline__ ChainHead load_head(const Geometry& g,int q) {
-    const int e=__ldg(g.heads+q);
-    const int j=unsigned(e)<unsigned(g.e) ? __ldg(g.j+e) : -1;
-    return {e,j};
-}
-
-// g.points is intentionally excluded: it is defined only for physical edges.
-// The caller validates the edge index before issuing these loads.
-__device__ __forceinline__ ChainLink load_link(const Geometry& g,int e) {
-    return {__ldg(g.i+e),__ldg(g.next+e),__ldg(g.du+e)};
-}
-
 __global__ void grouped_vjp(Geometry g,Radial r,LayerData p) {
     constexpr int G=Geometry::centers;
     __shared__ SharedRow row[G];
@@ -96,28 +81,30 @@ __global__ void grouped_vjp(Geometry g,Radial r,LayerData p) {
     }
     __syncthreads();
 
-    // Each source can have several chains across different center tiles
-    // or hash segments. Scatter once per chain, never once per neighbor ID.
+    // Each warp can address any member by index, without waiting on the
+    // preceding edge. Other center tiles may still touch this source.
     #pragma unroll 1
     for(int q=warp;q<count;q+=G) {
-        const ChainHead here=load_head(g,from+q);
-        if(unsigned(here.j)>=unsigned(g.n))continue;
-        int e=here.e;
-        const Features x=read_x<Body,C>(p.x,here.j,c);
+        const int2 range=__ldg(g.ranges+from+q);
+        const int start=range.x, size=(range.y&(Geometry::segment-1))+1;
+        const int j=range.y>>Geometry::segment_bits;
+        if(start<from || start>to-size || unsigned(j)>=unsigned(g.n))continue;
+        const Features x=read_x<Body,C>(p.x,j,c);
         Features dx={};
         bool touched=false;
         #pragma unroll 1
-        for(int step=0;unsigned(e)<unsigned(g.e) && step<to-from;++step) {
-            const ChainLink m=load_link(g,e);
-            if(m.i>=first && m.i<last && m.u.w>0.f && m.u.w<r.cutoff) {
-                const auto a=row[m.i-first].projection.get(lane);
-                const Factors f=lookup<C,true,true>(r,m.u.w,c,e,g.points);
-                const float sum=edge<true>(x,p.dx,here.j,c,m.u,a,f,&dx);
-                if(lane<4)atomicAdd(reinterpret_cast<float*>(g.grad+e)+lane,sum);
-                touched=true;
-            }
-            e=m.next;
+        for(int step=0;step<size;++step) {
+            const int2 member=__ldg(g.members+start+step);
+            const int i=member.x, e=member.y;
+            if(unsigned(i-first)>=unsigned(last-first) || unsigned(e)>=unsigned(g.e))continue;
+            const float4 u=__ldg(g.du+e);
+            if(!(u.w>0.f && u.w<r.cutoff))continue;
+            const auto a=row[i-first].projection.get(lane);
+            const Factors f=lookup<C,true,true>(r,u.w,c,e,g.points);
+            const float sum=edge<true>(x,p.dx,j,c,u,a,f,&dx);
+            if(lane<4)atomicAdd(reinterpret_cast<float*>(g.grad+e)+lane,sum);
+            touched=true;
         }
-        if(touched)scatter_features(p.dx,here.j,c,dx);
+        if(touched)scatter_features(p.dx,j,c,dx);
     }
 }

@@ -139,11 +139,14 @@ __global__ void reorder(Geometry g) {
 //
 // One block owns a group of consecutive centers. Half-full hash segments
 // bound the number of probes, even for a pathological row. Repeated images
-// share features but retain separate links. Different segments may produce
-// separate lists for the same source.
+// share features but retain separate edge IDs. Different segments may produce
+// separate ranges for the same source.
 __global__ void build_columns(Geometry g) {
-    constexpr int HashBits=11, Slots=1<<HashBits, Capacity=Slots/2;
-    __shared__ int tag[Slots], top[Slots], occupied[Capacity], size;
+    constexpr int HashBits=Geometry::segment_bits+1, Slots=1<<HashBits;
+    constexpr int Capacity=Geometry::segment;
+    static_assert(Capacity%B==0);
+    __shared__ int tag[Slots], top[Slots], occupied[Capacity], size, elems;
+    constexpr int PerThread=Capacity/B;
     const int block=blockIdx.x, t=threadIdx.x;
     const int start=block*Geometry::centers, last=min(g.n,start+Geometry::centers);
     const int a=g.ip[start], end=g.ip[last];
@@ -155,13 +158,18 @@ __global__ void build_columns(Geometry g) {
     int count=0;
     for(int base=a;base<end;base+=span) {
         const int stop=min(end,base+span);
-        if(t==0) size=0;
+        if(t==0) {size=0; elems=0;}
         for(int h=t;h<Slots;h+=blockDim.x) {
             tag[h]=-1;
-            top[h]=-1;
+            top[h]=0;
         }
         __syncthreads();
-        for(int pos=base+t;pos<stop;pos+=blockDim.x) {
+        int tags[PerThread],offsets[PerThread],edges[PerThread];
+        #pragma unroll
+        for(int z=0;z<PerThread;++z) {
+            const int pos=base+t+z*B;
+            edges[z]=-1;
+            if(pos>=stop)continue;
             const int e=g.io[pos];
             const int j=g.j[e];
             int h=(unsigned(j)*0x9e3779b9u)>>(32-HashBits);
@@ -175,14 +183,28 @@ __global__ void build_columns(Geometry g) {
                 if(old==j) break;
                 h=(h+1)&(Slots-1);
             }
-            // The slot is initialized prior to any key claims. Another
-            // edge may safely push before the winning claimant does.
-            g.next[e]=atomicExch(top+h,e);
+            offsets[z]=atomicAdd(top+h,1);
+            tags[z]=h;
+            edges[z]=e;
         }
         __syncthreads();
         const int used=size;
-        for(int k=t;k<used;k+=blockDim.x)
-            g.heads[a+count+k]=top[occupied[k]];
+        for(int k=t;k<used;k+=blockDim.x) {
+            const int h=occupied[k],len=top[h];
+            const int dst=base+atomicAdd(&elems,len);
+            top[h]=dst;
+            // len fits in one segment. The C=64, 51*n*C bound on n
+            // leaves more than the required low bits for this length.
+            g.ranges[a+count+k]=make_int2(dst,(tag[h]<<Geometry::segment_bits)|(len-1));
+        }
+        __syncthreads();
+        #pragma unroll
+        for(int z=0;z<PerThread;++z) {
+            const int e=edges[z];
+            if(e<0)continue;
+            const int dst=top[tags[z]]+offsets[z];
+            g.members[dst]=make_int2(g.i[e],e);
+        }
         count+=used;
         if(stop<end) __syncthreads();
     }
@@ -334,10 +356,6 @@ struct Launch {
         }
         if(!ptr) check(cub::DeviceScan::ExclusiveSum(nullptr,scan_size,g.ip,g.ip,n+1));
         if(grouped) {
-            const int groups=(n-1)/Geometry::centers+1;
-            g.heads=a.get<int>(e);
-            g.next=a.get<int>(e);
-            g.groups=a.get<int>(groups);
             keys=a.get<unsigned>(n);
             sorted_keys=a.get<unsigned>(n);
             rows=a.get<int>(n);
@@ -355,7 +373,7 @@ struct Launch {
         // Reserve 13 more slots there for the input gradients. In deeper
         // networks all 16 fit in the regular 51-slot path buffer.
         size_t slots=nc*(depth>2 ? 51 : derivatives ? 16 : 13);
-        if (compact) slots=std::max(16*nc,size_t(chunk)*51*c);
+        if (compact) slots=16*nc;
         paths=a.get<float>(slots);
         if(networks) {
             size_t bytes=0;
@@ -368,12 +386,23 @@ struct Launch {
             temp[q]=derivatives ? nullptr : a.get<float>(nc*components[q]);
         }
         tape.resize(depth);
+        // Ranges are built only after the final layer's adjoint has
+        // finished reading that layer's tape. Reserve the larger layout.
+        Arena packet=a;
         for(int h=0;h<depth;h++) {
+            if(h+1==depth)packet=a;
             for(int q=0;q<3;q++) {
                 // Without a VJP, no feature needs to survive its layer.
                 if (h>0 || q==0) tape[h].x[q]=derivatives ? a.get<float>(nc*components[q]) : temp[q];
                 if (h+1<depth || q==0) tape[h].z[q]=derivatives ? a.get<float>(nc*components[q]) : temp[q];
             }
+        }
+        if(grouped) {
+            const int groups=(n-1)/Geometry::centers+1;
+            g.ranges=packet.get<int2>(e);
+            g.members=packet.get<int2>(e);
+            g.groups=packet.get<int>(groups);
+            a.size=std::max(a.size,packet.size);
         }
         matrices.layout(a);
         return a.size;
@@ -404,14 +433,13 @@ struct Launch {
             check(cub::DeviceScan::ExclusiveSum(scan,scan_size,counts,counts,n+1,s));
         }
         reorder<<<blocks(g.e),B,0,s>>>(g);
-        if(grouped) {
-            const int groups=(n-1)/Geometry::centers+1;
-            build_columns<<<groups,B,0,s>>>(g);
-        }
         embed<<<blocks(n*c),B,0,s>>>(n,c,p.elements,f.species,p.embedding,state[0]);
 
         // Rank arrays are [atom, component, path, channel]. Only body blocks
         // use all 51 slots. Packed outputs die after the following projection.
+        // Set only during graph construction, when a body also writes
+        // the transformed inputs of the following layer on the same stream.
+        int ready_layer=-1;
         auto pass = [&](int l, bool back) {
             const Layer& b=p.layers[l];
             Radial radial=b.radial;
@@ -449,18 +477,22 @@ struct Launch {
                          b.gate_weight[q],b.gate_bias[q],nullptr,dst);
             };
             if(!back) {
-                if(c!=64 || !channels64::channels(b,n,kind,false,state,a.x,s))
+                if(ready_layer!=l && (c!=64 || !channels64::channels(b,n,kind,false,state,a.x,s)))
                     for(int q=0;q<(kind==0 ? 1 : 3);q++)
                         matrices.apply(h,s,b.channel[q].forward,n*components[q],state[q],a.x[q],false);
-                // A grouped body keeps its independent messages on-chip until
-                // all three projections, gates and residuals are complete.
-                if(grouped && kind==1 && grouped_message_forward(g,radial,b,a.x,a.z,state,s))
-                    return;
-                if (compact && kind==1) {
-                    // The tape keeps x for all source atoms. Reuse the same
-                    // small path range for each tile once its gates are done.
+                if(compact && kind==1) {
+                    bool prepared=false;
+                    if(grouped_message_forward(g,radial,b,a.x,a.z,state,p.layers[l+1],
+                                               tape[l+1].x,l+2==p.count,prepared,s)) {
+                        if(prepared) ready_layer=l+1;
+                        return;
+                    }
+                    // The final layer needs 16*n channel vectors. When the
+                    // layout prevents direct projection, bound the 51-path
+                    // fallback by this same allocation (n>=4).
+                    const int tile_size=std::min(chunk,16*n/51);
                     for (int start=0;start<n;) {
-                        int count=std::min(n-start,chunk);
+                        int count=std::min(n-start,tile_size);
                         size_t extent=size_t(count)*c;
                         float* tile[3]={paths,paths+3*extent,paths+15*extent};
                         body_tile(g,radial,start,count,a.x,tile,s);
@@ -505,7 +537,12 @@ struct Launch {
         readout<<<blocks(n*32),B,0,s>>>(p,f,n,paths,derivatives);
         if(derivatives) {
             matrices.apply(h,s,p.readout.reverse,n,paths,state[0],false);
-            for(int l=p.count-1;l>=0;l--) pass(l,true);
+            pass(p.count-1,true);
+            if(grouped) {
+                const int groups=(n-1)/Geometry::centers+1;
+                build_columns<<<groups,B,0,s>>>(g);
+            }
+            for(int l=p.count-2;l>=0;l--) pass(l,true);
             if(f.scaling) {
                 chain<true><<<blocks(g.e),B,0,s>>>(g,f,virial,wide);
                 finish<<<1,9,0,s>>>(f,virial);
@@ -555,7 +592,7 @@ static const char *prepare_impl(const Potential* p, const Frame* f, int n, int e
         run.prepacked=prepacked;
         // An energy-only plan aliases x and z. A tiled body must never
         // overwrite inputs required by the next batch of centers.
-        run.compact=n>Launch::chunk && run.derivatives && run.packed && p->count>2;
+        run.compact=n>=4 && run.derivatives && run.packed && p->count>2;
         for (int i=1;run.compact && i+1<p->count;++i)
             for (int q=0;q<3;++q) {
                 const auto& pmap=p->layers[i].projection[q];
@@ -564,7 +601,7 @@ static const char *prepare_impl(const Potential* p, const Frame* f, int n, int e
             }
         // Graph shape chooses a schedule. Occupancy and grouping are rebuilt
         // on-device for every frame, even if the edge capacity is unchanged.
-        run.grouped=run.compact && e>=24*n;
+        run.grouped=run.compact && n>Launch::chunk && e>=24*n;
         run.matrices.collect(*p,run.derivatives);
         *bytes=run.layout(nullptr,n,e,p->width,p->count);
         check(cudaMalloc(&engine->workspace,*bytes));
