@@ -230,6 +230,14 @@ def test_native_bad_table_fails_before_packing(runtime_factory):
             rt(source)
         assert rt.captures == 0
     radial.table = address
+    projection = rt._weights.layers[1].projection[0].forward
+    address = projection.w
+    for pointer in (None, address+1):
+        projection.w = pointer
+        with pytest.raises(RuntimeError, match="body projection"):
+            rt(source)
+        assert rt.captures == 0
+    projection.w = address
     _check(rt(source), _oracle(reference, frame), frame)
     assert rt.captures == 1
 
@@ -674,10 +682,11 @@ def test_native_grouped_full_segment_length(runtime_factory):
 
 @_GPU
 @pytest.mark.parametrize("unaligned", ["projection", "next_channel"])
-def test_native_compact_body_alignment_fallback(runtime_factory, unaligned):
-    """Leave room for exactly one 51-path center in the 4-atom 16N scratch."""
+@pytest.mark.parametrize("props", [_PROPS, ("energy",)])
+def test_native_compact_body_alignment_fallback(runtime_factory, unaligned, props):
+    """Only one center fits in the compact fallback buffer at this size."""
     reference, make = runtime_factory
-    rt = make(1, compensated=False)
+    rt = make(1, props=props, compensated=False)
     layers = rt._weights.layers
     weight = (layers[1].projection[1] if unaligned == "projection"
               else layers[2].channel[1]).reverse
@@ -693,6 +702,52 @@ def test_native_compact_body_alignment_fallback(runtime_factory, unaligned):
         atoms.positions[1, 0] += shift
         frame = batch(atoms)
         expected = _oracle(reference, frame)
-        actual = _check(rt(_device(frame)), expected, frame)
+        actual = _check(rt(_device(frame)), {k: expected[k] for k in props}, frame)
         assert rt.captures == 1
+        if "forces" in props:
+            assert (actual["forces"] - expected["forces"]).norm() < .01 * expected["forces"].norm()
+        torch.testing.assert_close(actual["energy"], expected["energy"], atol=1e-4, rtol=0)
+
+
+@_GPU
+@pytest.mark.parametrize("depth", [4, 5])
+def test_native_energy_and_force_tape_lifetimes(depth):
+    """Alternate inactive input banks and cross-layer transforms for both parities."""
+    from hotpp.entrypoints.train import get_model
+    from hotpp.native_cuda import NativeInference
+    from unittests.test_inference import configuration
+
+    cfg = configuration(layers=depth)
+    cfg["Model"].update(nEmbedding=64, nHidden=64)
+    model = get_model(cfg, [7, 31], 0., [-6.7, -1.9], 10., 3.)
+    model.register_buffer("cutoff", torch.tensor(5.))
+    model.register_buffer("all_elements", torch.tensor([7, 31]))
+    model = model.float().eval().requires_grad_(False)
+    reference = copy.deepcopy(model).double()
+    device = model.cuda()
+    opts = dict(radial_table="inline", compensated=False, capacity_multiple=256)
+    full = NativeInference(device, properties=_PROPS, **opts)
+    energy = NativeInference(device, properties=("energy",), **opts)
+    assert len(full._weights.layers) == len(energy._weights.layers) == depth
+    for name in ("left", "tilted", "isolated", "right", "return"):
+        frame = _frames()[name]
+        data = _device(frame)
+        expected = _oracle(reference, frame)
+        u = energy(data)["energy_p"].clone()
+        actual = _check(full(data), expected, frame)
+        torch.testing.assert_close(u.cpu(), expected["energy"], atol=1e-4, rtol=0)
+        torch.testing.assert_close(u.cpu(), actual["energy"], atol=1e-4, rtol=0)
         assert (actual["forces"] - expected["forces"]).norm() < .01 * expected["forces"].norm()
+        assert full.captures == energy.captures == 1
+        assert energy.workspace_bytes < full.workspace_bytes
+    # A change of atom count must rebuild both instances for the new sizes.
+    for count in (4, 5, 9, 17):
+        positions = np.indices((3, 3, 3)).reshape(3, -1).T[:count]*2.2
+        frame = batch(Atoms(numbers=np.where(np.arange(count)%2, 7, 31), positions=positions,
+                            cell=np.eye(3)*12, pbc=True))
+        data = _device(frame)
+        captures = full.captures
+        expected = _oracle(reference, frame)
+        _check(full(data), expected, frame)
+        torch.testing.assert_close(energy(data)["energy_p"].cpu(), expected["energy"], atol=1e-4, rtol=0)
+        assert full.captures == energy.captures == captures+1

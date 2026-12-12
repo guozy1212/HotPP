@@ -75,7 +75,7 @@ __global__ void grouped_vjp(Geometry g,Radial r,LayerData p) {
         activation_grad(p,i,lane,row[warp].dz);
         activation_grad(p,i,lane+32,row[warp].dz);
         __syncwarp(full);
-        const auto a=pack(project(p.weights,row[warp].dz,c));
+        const auto a=pack(project(p,row[warp].dz,c));
         __syncwarp(full);
         row[warp].projection.put(lane,a);
     }

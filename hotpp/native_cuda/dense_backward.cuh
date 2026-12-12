@@ -73,7 +73,11 @@ __device__ __forceinline__ float edge(const Features& x,Output dx,int j,int c,fl
     float df1=s*lu,df2=s*uru + p*nu;
     float du[3];
     #pragma unroll
-    for(int b=0;b<3;++b) du[b]=(s*f1)*a.l[b]+f2*(s*ru[b]+p*a.n[b]+nu*vec[b]);
+    for(int b=0;b<3;++b) {
+        if constexpr(Grouped)
+            du[b]=(f2*nu)*vec[b]+((f2*p)*a.n[b]+((s*f2)*ru[b]+(s*f1)*a.l[b]));
+        else du[b]=(s*f1)*a.l[b]+f2*(s*ru[b]+p*a.n[b]+nu*vec[b]);
+    }
     #pragma unroll
     for(int k=0;k<3;++k) {
         const float* row=x.t[k];
@@ -83,15 +87,26 @@ __device__ __forceinline__ float edge(const Features& x,Output dx,int j,int c,fl
         const float dv=f0*a.m[k]+f1*wu+(f2*nu)*dir[k];
         if constexpr(Grouped) local->v[k]=__fadd_rn(local->v[k],dv);
         else atomicAdd(dx.v+3*base+k*C+c,dv);
-        df0+=dot3(a.z[k],row);
-        df1+=vec[k]*wu+a.o[k]*q;
+        if constexpr(Grouped) {
+            // Accumulate each product into the running sum with one rounding.
+            #pragma unroll
+            for(int b=0;b<3;++b) df0=__fmaf_rn(a.z[k][b],row[b],df0);
+            df1=__fmaf_rn(vec[k],wu,__fmaf_rn(a.o[k],q,df1));
+        } else {
+            df0+=dot3(a.z[k],row);
+            df1+=vec[k]*wu+a.o[k]*q;
+        }
         df2+=q*hu;
         #pragma unroll
         for(int b=0;b<3;++b) {
             const float dt=f0*a.z[k][b]+dq*dir[b];
             if constexpr(Grouped) local->t[k][b]=__fadd_rn(local->t[k][b],dt);
             else atomicAdd(dx.t+9*base+(3*k+b)*C+c,dt);
-            du[b]+=(f1*vec[k])*a.w[k][b]+(f2*q)*a.h[k][b]+dq*row[b];
+            if constexpr(Grouped) {
+                du[b]=__fmaf_rn(f1*vec[k],a.w[k][b],du[b]);
+                du[b]=__fmaf_rn(f2*q,a.h[k][b],du[b]);
+                du[b]=__fmaf_rn(dq,row[b],du[b]);
+            } else du[b]+=(f1*vec[k])*a.w[k][b]+(f2*q)*a.h[k][b]+dq*row[b];
         }
     }
     return reduce4(du[0],du[1],du[2],f.df[0]*df0+f.df[1]*df1+f.df[2]*df2,c&31);
@@ -126,13 +141,19 @@ struct LayerData {
     Input x, z, state, weights;
     Output dx;
     const float *vw, *vb, *tw, *tb;
+    const float4* packed;
 };
-struct GateGrad { float plane[13][C]; };
+// Vectorize the four broadcasts of the adjoints without changing any
+// accumulations or assumptions about symmetry. One row: 13 x C FP32.
+struct alignas(16) GateGrad {
+    float4 sv[C],lo[C],hi[C];
+    float last[C];
+};
 
 template<int D>
 __device__ __forceinline__ void gate_grad(const float* z, const float* incoming,
                                        const float* weights, const float* bias,
-                                       int i, int c, GateGrad& out, int first) {
+                                       int i, int c, float* out) {
     const int base = (i*D)*C+c;
     float values[D], grads[D], norm=0.f, dot=0.f;
     #pragma unroll
@@ -147,49 +168,68 @@ __device__ __forceinline__ void gate_grad(const float* z, const float* incoming,
     const float scale=2.f*w*(dot*gate*(1.f-gate));
     #pragma unroll
     for(int a=0;a<D;++a)
-        out.plane[first+a][c]=gate*grads[a]+scale*values[a];
+        out[a]=gate*grads[a]+scale*values[a];
 }
 
 __device__ __forceinline__ void activation_grad(const LayerData& p, int i, int c, GateGrad& out) {
     const int k=i*C+c;
     const float value=p.z.s[k], s=1.f/(1.f+expf(-value));
-    out.plane[0][c]=p.state.s[k]*(s*(1.f+value*(1.f-s)));
-    gate_grad<3>(p.z.v,p.state.v,p.vw,p.vb,i,c,out,1);
-    gate_grad<9>(p.z.t,p.state.t,p.tw,p.tb,i,c,out,4);
+    const float a=p.state.s[k]*(s*(1.f+value*(1.f-s)));
+    float v[3],t[9];
+    gate_grad<3>(p.z.v,p.state.v,p.vw,p.vb,i,c,v);
+    gate_grad<9>(p.z.t,p.state.t,p.tw,p.tb,i,c,t);
+    out.sv[c]=make_float4(a,v[0],v[1],v[2]);
+    out.lo[c]=make_float4(t[0],t[1],t[2],t[3]);
+    out.hi[c]=make_float4(t[4],t[5],t[6],t[7]);
+    out.last[c]=t[8];
 }
-
-// weights contains the FORWARD row-major [64, paths*64] weights. Dotting
-// along the leading index computes G = dZ @ W without storing its transpose.
-__device__ __forceinline__ Adjoint project(
-        Input weights, const GateGrad& dz, int c) {
+// G = dZ @ W. Each weight is used in exactly the original path order.
+// Compact plans store all paths for a (k,c) pair in one aligned vector.
+// The ordinary row-major view remains available for other plans.
+template<int Paths, bool Packed>
+__device__ __forceinline__ float4 path_weights(const float* src,const float4* packed,
+                                               int rank,int k,int c) {
+    if constexpr(Packed) return __ldg(packed+(rank*C+k)*C+c);
+    const float* row=src+k*Paths*C+c;
+    return make_float4(row[0],row[C],row[2*C],Paths==4?row[3*C]:0.f);
+}
+template<bool Packed>
+__device__ __forceinline__ Adjoint project_impl(
+        const LayerData& p,const GateGrad& dz,int c) {
     Adjoint g={};
     #pragma unroll 2
     for(int k=0;k<C;++k) {
-        const float *ws=weights.s+k*3*C+c;
-        const float *wv=weights.v+k*4*C+c;
-        const float *wt=weights.t+k*4*C+c;
-        const float s=dz.plane[0][k];
-        g.a=__fmaf_rn(s,ws[0],g.a);
-        g.b=__fmaf_rn(s,ws[C],g.b);
-        g.d=__fmaf_rn(s,ws[2*C],g.d);
+        const float4 ws=path_weights<3,Packed>(p.weights.s,p.packed,0,k,c);
+        const float4 wv=path_weights<4,Packed>(p.weights.v,p.packed,1,k,c);
+        const float4 wt=path_weights<4,Packed>(p.weights.t,p.packed,2,k,c);
+        const float4 sv=dz.sv[k],lo=dz.lo[k],hi=dz.hi[k];
+        const float s=sv.x,vv[]={sv.y,sv.z,sv.w};
+        const float mat[]={lo.x,lo.y,lo.z,lo.w,hi.x,hi.y,hi.z,hi.w,dz.last[k]};
+        g.a=__fmaf_rn(s,ws.x,g.a);
+        g.b=__fmaf_rn(s,ws.y,g.b);
+        g.d=__fmaf_rn(s,ws.z,g.d);
         #pragma unroll
         for(int a=0;a<3;++a) {
-            const float v=dz.plane[1+a][k];
-            g.l[a]=__fmaf_rn(v,wv[0],g.l[a]);
-            g.m[a]=__fmaf_rn(v,wv[C],g.m[a]);
-            g.n[a]=__fmaf_rn(v,wv[2*C],g.n[a]);
-            g.o[a]=__fmaf_rn(v,wv[3*C],g.o[a]);
+            const float v=vv[a];
+            g.l[a]=__fmaf_rn(v,wv.x,g.l[a]);
+            g.m[a]=__fmaf_rn(v,wv.y,g.m[a]);
+            g.n[a]=__fmaf_rn(v,wv.z,g.n[a]);
+            g.o[a]=__fmaf_rn(v,wv.w,g.o[a]);
             #pragma unroll
             for(int b=0;b<3;++b) {
-                const float t=dz.plane[4+3*a+b][k];
-                g.r[a][b]=__fmaf_rn(t,wt[0],g.r[a][b]);
-                g.w[a][b]=__fmaf_rn(t,wt[C],g.w[a][b]);
-                g.z[a][b]=__fmaf_rn(t,wt[2*C],g.z[a][b]);
-                g.h[a][b]=__fmaf_rn(t,wt[3*C],g.h[a][b]);
+                const float t=mat[3*a+b];
+                g.r[a][b]=__fmaf_rn(t,wt.x,g.r[a][b]);
+                g.w[a][b]=__fmaf_rn(t,wt.y,g.w[a][b]);
+                g.z[a][b]=__fmaf_rn(t,wt.z,g.z[a][b]);
+                g.h[a][b]=__fmaf_rn(t,wt.w,g.h[a][b]);
             }
         }
     }
     return g;
+}
+
+__device__ __forceinline__ Adjoint project(const LayerData& p,const GateGrad& dz,int c) {
+    return p.packed ? project_impl<true>(p,dz,c) : project_impl<false>(p,dz,c);
 }
 
 struct Neighbor {
@@ -245,7 +285,7 @@ __global__ void pipelined_vjp(Geometry g,Radial r,LayerData data) {
     neighbors.prepare(g,r,begin+c,end,c);
     activation_grad(data,i,c,dz);
     __syncthreads();
-    const auto a=pack(project(data.weights,dz,c));
+    const auto a=pack(project(data,dz,c));
     const auto* coeff=reinterpret_cast<const float4*>(r.table);
     for(int base=begin;base<end;base+=C) {
         if(base>begin) {
@@ -308,7 +348,7 @@ __global__ void body_vjp(Geometry g,Radial r,LayerData data){
     if(begin>=end)return;
     activation_grad(data,i,c,dz);
     __syncthreads();
-    const auto a=pack(project(data.weights,dz,c));
+    const auto a=pack(project(data,dz,c));
     constexpr int strip_size = Tiled ? 32 : 8;
     for(int base=begin;base<end;base+=strip_size){
         int count=min(strip_size,end-base);
@@ -339,7 +379,8 @@ __global__ void body_vjp(Geometry g,Radial r,LayerData data){
 
 bool dense_message_backward(const Geometry& g, const Radial& r, const Layer& layer,
                   const float* const* x, const float* const* z,
-                  const float* const* state, float* const* dx, cudaStream_t stream) {
+                  const float* const* state, float* const* dx, cudaStream_t stream,
+                  const float4* packed) {
     using namespace dense;
     if(g.c!=64 || (g.e<16*g.n && !g.points))return false;
     if(g.n<1 || g.e<0 || !r.table || r.origin<1 || r.scale<0 ||
@@ -360,7 +401,7 @@ bool dense_message_backward(const Geometry& g, const Radial& r, const Layer& lay
     const LayerData p{{x[0],x[1],x[2]},{z[0],z[1],z[2]},{state[0],state[1],state[2]},
                    {layer.projection[0].forward.w,layer.projection[1].forward.w,layer.projection[2].forward.w},
                    {dx[0],dx[1],dx[2]},layer.gate_weight[1],layer.gate_bias[1],
-                   layer.gate_weight[2],layer.gate_bias[2]};
+                   layer.gate_weight[2],layer.gate_bias[2],packed};
     for(int a=0,count=1;a<3;++a,count*=3)
         if(cudaMemsetAsync(dx[a],0,sizeof(float)*size_t(g.n)*C*count,stream)!=cudaSuccess)
             throw std::runtime_error("Cannot initialize dense feature adjoints");

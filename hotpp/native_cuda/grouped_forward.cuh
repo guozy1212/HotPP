@@ -116,7 +116,7 @@ __device__ __forceinline__ Activated project(const Row& m,const Data& d,int i,
     product<2>(m,d.wt,c,slot,col,y,v);
     product<3>(m,d.wt,c,slot,col,y,v);
     y+=d.bias.s?d.bias.s[c]:0.f;
-    d.z.s[i*C+c]=y;
+    if(d.z.s) d.z.s[i*C+c]=y;
     const auto add=bias?read_four(bias,col):Pack{};
     const auto w=read_four(slot?d.tw:d.vw,col),b=read_four(slot?d.tb:d.vb,col);
     Activated out;
@@ -127,7 +127,7 @@ __device__ __forceinline__ Activated project(const Row& m,const Data& d,int i,
         out.a[p]=take(state+base+p*C);
         #pragma unroll
         for(int u=0;u<4;u++) v[p].f[u]+=add.f[u];
-        put(z+base+p*C,v[p]);
+        if(z) put(z+base+p*C,v[p]);
     }
     #pragma unroll
     for(int u=0;u<4;u++) {
@@ -225,7 +225,7 @@ bool grouped_message_forward(const Geometry& g,const Radial& r,const Layer& laye
        !r.table || !aligned(r.table) || r.scale<=0 || r.origin<1 ||
        r.origin>=INT32_MAX/(64*12) || r.power<0 || r.power>16 ||
        !(r.start>=0.f && r.start<r.cutoff && double(r.scale)*r.cutoff<=r.origin) ||
-       !x || !z || !state || !g.ip || !g.io || !g.du || !g.j) return false;
+       !x || !state || !g.ip || !g.io || !g.du || !g.j) return false;
     bool cross=nextx!=nullptr;
     for(int q=0;q<3;q++) {
         const auto& p=layer.projection[q];
@@ -236,20 +236,20 @@ bool grouped_message_forward(const Geometry& g,const Radial& r,const Layer& laye
            (q && (!layer.gate_weight[q] || !aligned(layer.gate_weight[q]) ||
                   !layer.gate_bias[q] || !aligned(layer.gate_bias[q]))) ||
            !state[q] || !x[q] || state[q]==x[q] || !aligned(state[q]) ||
-           !z[q] || z[q]==x[q] || z[q]==state[q] || !aligned(z[q])) return false;
+           (z && (!z[q] || z[q]==x[q] || z[q]==state[q] || !aligned(z[q])))) return false;
         // The transformed input belongs to the next layer, while this
         // layer's x and z must remain available throughout its backward pass.
         const auto& a=after.channel[q];
         if(!cross || a.forward.hi || a.reverse.hi || a.forward.n!=64 || a.forward.k!=64 ||
            a.reverse.k!=64 || a.reverse.n!=64 || !a.forward.w || !a.reverse.w ||
            !aligned(a.reverse.w) || !aligned(a.forward.bias) || !nextx[q] ||
-           nextx[q]==state[q] || nextx[q]==x[q] || nextx[q]==z[q] || !aligned(nextx[q]))
+           nextx[q]==state[q] || nextx[q]==x[q] || (z && nextx[q]==z[q]) || !aligned(nextx[q]))
             cross=false;
     }
     const Data d{{x[0],x[1],x[2]},
         {layer.projection[0].reverse.w,layer.projection[1].reverse.w,layer.projection[2].reverse.w},
         {layer.projection[0].forward.bias,layer.projection[1].forward.bias,layer.projection[2].forward.bias},
-        {z[0],z[1],z[2]}, {state[0],state[1],state[2]},
+        z ? Output{z[0],z[1],z[2]} : Output{}, {state[0],state[1],state[2]},
         layer.gate_weight[1],layer.gate_bias[1],layer.gate_weight[2],layer.gate_bias[2]};
     Next next{};
     if(cross) {

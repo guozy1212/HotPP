@@ -36,7 +36,8 @@ struct Geometry64 {
 // On false no work has been enqueued and the caller uses the general path.
 bool dense_message_backward(const Geometry&, const Radial&, const Layer&,
                             const float* const* x, const float* const* z,
-                            const float* const* state, float* const* dx, cudaStream_t);
+                            const float* const* state, float* const* dx, cudaStream_t,
+                            const float4* packed=nullptr);
 
 extern "C" {
 int hotpp_abi_version();
