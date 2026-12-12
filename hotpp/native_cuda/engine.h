@@ -54,3 +54,8 @@ const char *hotpp_replay(void *instance, cudaStream_t);
 cudaGraphExec_t hotpp_executable(void *instance);
 void hotpp_destroy(void *instance);
 }
+
+// Body centers [first,first+count) consume the full neighbor CSR and all node
+// inputs, but write compact path rows beginning at zero.
+void body_tile(const Geometry&, const Radial&, int first, int count,
+               const float* const* x, float* const* y, cudaStream_t);

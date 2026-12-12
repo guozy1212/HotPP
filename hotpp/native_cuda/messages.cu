@@ -18,6 +18,23 @@ __device__ __forceinline__ int bound(int index, int count) {
     return min(max(index, 0), count);
 }
 
+template<int C, bool Derivative>
+__device__ __forceinline__ Factors cubic(const Radial& r,const float4 *row,int c,
+                                        float t,RadialPoint point) {
+    Factors a = {};
+    #pragma unroll
+    for(int k=0;k<3;k++) {
+        const float4 v=__ldg(row+k*C+c);
+        const float value=v.x+t*(v.y+t*(v.z+t*v.w));
+        a.f[k]=value*point.value;
+        if constexpr (Derivative) {
+            const float slope=(v.y+t*(2.f*v.z+t*3.f*v.w))*r.scale;
+            a.df[k]=slope*point.value+value*point.slope;
+        }
+    }
+    return a;
+}
+
 template<int C, bool Derivative, bool Shared>
 __device__ __forceinline__ Factors lookup(const Radial& r, float d, int c, int edge,
                                          const RadialPoint* points) {
@@ -27,18 +44,7 @@ __device__ __forceinline__ Factors lookup(const Radial& r, float d, int c, int e
         const int left=min(int(scaled), r.origin-1);
         const float t=scaled-left;
         const auto* row=reinterpret_cast<const float4*>(r.table)+size_t(left)*3*C;
-        Factors a = {};
-        #pragma unroll
-        for(int k=0;k<3;k++) {
-            const float4 v=row[k*C+c];
-            const float value=v.x+t*(v.y+t*(v.z+t*v.w));
-            a.f[k]=value*point.value;
-            if constexpr (Derivative) {
-                const float slope=(v.y+t*(2.f*v.z+t*3.f*v.w))*r.scale;
-                a.df[k]=slope*point.value+value*point.slope;
-            }
-        }
-        return a;
+        return cubic<C,Derivative>(r,row,c,t,point);
     }
     if (r.scale == 0) {
         Factors a;
@@ -402,10 +408,23 @@ void run_forward(Geometry g, Radial r, Input x, Output y, cudaStream_t stream) {
 }
 
 #include "dense_forward.cuh"
+} // namespace
+
+#include "dense_backward.cuh"
+
+namespace {
+#include "endpoints.cuh"
 
 template<int C, bool Shared=false>
 void dispatch(Geometry g, Radial r, int kind, Input x, Input dy, Output out,
               cudaStream_t stream, bool reverse) {
+    if constexpr (C==64 && Shared) {
+        if (kind!=Body) {
+            if(g.e<16*g.n) endpoints::launch<1>(g,r,kind,x,dy,out,stream,reverse);
+            else endpoints::launch<4>(g,r,kind,x,dy,out,stream,reverse);
+            return;
+        }
+    }
     if (!reverse) {
         if (kind == Start) run_forward<Start, C, Shared>(g, r, x, out, stream);
         else if (kind == End) run_forward<End, C, Shared>(g, r, x, out, stream);
@@ -464,4 +483,20 @@ void message_backward(const Geometry& g, const Radial& r, int kind,
     run(g, r, kind, x, dy, dx, stream, true);
 }
 
-#include "dense_backward.cuh"
+void body_tile(const Geometry& g,const Radial& r,int first,int count,
+               const float* const* x,float* const* y,cudaStream_t stream) {
+    if (!g.points || g.c!=64 || first<0 || count<=0 || first>g.n-count ||
+        !r.table || r.origin<1 || r.scale<=0 || r.power<0 || r.power>16 ||
+        !(0.f<=r.start && r.start<r.cutoff && double(r.scale)*r.cutoff<=r.origin))
+        throw std::invalid_argument("Invalid body tile geometry");
+    Geometry rows=g;
+    rows.ip+=first;
+    // Leave rows.n unchanged. It bounds global source indices. Both kernels
+    // map exactly the count selected centers, without excess center lanes.
+    const Input input{x[0],x[1],x[2]};
+    const Output out{y[0],y[1],y[2]};
+    if (g.e<16*g.n)
+        forward<Body,64,true,2><<<count,128,0,stream>>>(rows,r,input,out);
+    else
+        dense_forward::body<<<2*count,128,0,stream>>>(rows,r,input,out);
+}

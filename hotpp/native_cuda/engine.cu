@@ -6,6 +6,7 @@
 #undef NDEBUG
 #endif
 #include "engine.h"
+#include "projection.cuh"
 #include "packed_linear.cuh"
 #include "exact_radial.cuh"
 #include <cub/device/device_scan.cuh>
@@ -204,6 +205,10 @@ struct Arena {
 constexpr int components[]={1,3,9};
 struct Tape {float *x[3]{}, *z[3]{};};
 struct Launch {
+    // 2048 centers limit the FP32 51-path tile to 25.5 MiB. Read all
+    // source atoms from the tape regardless of the tile boundary.
+    static constexpr int chunk=2048;
+    bool compact=false;
     PackedMatrices matrices;
     Geometry64 wide{};
     Geometry g;
@@ -239,7 +244,9 @@ struct Launch {
         // At the last block the adjoints occupy only three scalar paths.
         // Reserve 13 more slots there for the input gradients. In deeper
         // networks all 16 fit in the regular 51-slot path buffer.
-        paths=a.get<float>(nc*(depth>2 ? 51 : derivatives ? 16 : 13));
+        size_t slots=nc*(depth>2 ? 51 : derivatives ? 16 : 13);
+        if (compact) slots=std::max(16*nc,size_t(chunk)*51*c);
+        paths=a.get<float>(slots);
         if(networks) {
             size_t bytes=0;
             for(int l=0;l<depth;l++)
@@ -304,38 +311,63 @@ struct Launch {
             float* y[3]={paths,nullptr,nullptr};
             for(int q=1;q<3 && kind!=2;q++)
                 y[q]=y[q-1]+size_t(n)*components[q-1]*b.projection[q-1].forward.k;
+            // Each projected center has its own residual and local gate.
+            // x has already been computed for every source, so updating
+            // state in one tile cannot affect the inputs of a later tile.
+            auto project = [&](int q,int start,int count,const float* input) {
+                const int d=components[q];
+                const size_t offset=size_t(start)*d*c;
+                float* target=a.z[q]+offset;
+                float* dst=state[q]+offset;
+                if(kind==1 && projection::apply(b,q,count,input,derivatives ? target : nullptr,dst,s))
+                    return;
+                matrices.apply(h,s,b.projection[q].forward,count*d,input,target,false);
+                activate(s,count,c,d,target,(kind || !q) ? dst : nullptr,
+                         b.gate_weight[q],b.gate_bias[q],nullptr,dst);
+            };
             if(!back) {
                 for(int q=0;q<(kind==0 ? 1 : 3);q++)
                     matrices.apply(h,s,b.channel[q].forward,n*components[q],state[q],a.x[q],false);
+                if (compact && kind==1) {
+                    // The tape keeps x for all source atoms. Reuse the same
+                    // small path range for each tile once its gates are done.
+                    for (int start=0;start<n;) {
+                        int count=std::min(n-start,chunk);
+                        size_t extent=size_t(count)*c;
+                        float* tile[3]={paths,paths+3*extent,paths+15*extent};
+                        body_tile(g,radial,start,count,a.x,tile,s);
+                        for(int q=2;q>=0;--q) project(q,start,count,tile[q]);
+                        start+=count;
+                    }
+                    return;
+                }
                 message_forward(g,radial,kind,a.x,y,s);
             }
             // A fused VJP reads z until the last center completes. Keep dx
             // in the unused paths arena so neighboring centers cannot race it.
             const bool fused=back && kind==1 &&
                 dense_message_backward(g,radial,b,a.x,a.z,state,end_dx,s);
+            if (back && kind==1 && compact && !fused)
+                throw std::runtime_error("Compact body requires a fused message VJP");
             if(fused) dx=end_dx;
-            const int outputs=fused ? 0 : (kind==2 ? 1 : 3);
-            for(int q=0;q<outputs;q++) {
-                const Pair& map=b.projection[q];
-                const int d=components[q];
-                if(!back) {
-                    matrices.apply(h,s,map.forward,n*d,y[q],a.z[q],false);
-                    const float* prev=(kind || !q) ? state[q] : nullptr;
-                    activate(s,n,c,d,a.z[q],prev,b.gate_weight[q],b.gate_bias[q],
-                             nullptr,state[q]);
-                } else {
+            const int outputs=kind==2 ? 1 : 3;
+            if(!back) {
+                for(int q=0;q<outputs;++q) project(q,0,n,y[q]);
+                return;
+            }
+            if(!fused) {
+                for(int q=0;q<outputs;++q) {
+                    const int d=components[q];
                     activate(s,n,c,d,a.z[q],nullptr,b.gate_weight[q],b.gate_bias[q],
                              state[q],a.z[q]);
-                    matrices.apply(h,s,map.reverse,n*d,a.z[q],y[q],false);
+                    matrices.apply(h,s,b.projection[q].reverse,n*d,a.z[q],y[q],false);
                 }
+                message_backward(g,radial,kind,a.x,y,dx,s);
             }
-            if(back) {
-                if(!fused) message_backward(g,radial,kind,a.x,y,dx,s);
-                // The residual carries the previous adjoint, except for ranks
-                // absent at the readout. The embedding has no spatial gradient.
-                if(kind) for(int q=0;q<3;q++)
-                    matrices.apply(h,s,b.channel[q].reverse,n*components[q],dx[q],state[q],kind!=2 || !q);
-            }
+            // The residual carries the previous adjoint, except for ranks
+            // absent at the readout. The embedding has no spatial gradient.
+            if(kind) for(int q=0;q<3;q++)
+                matrices.apply(h,s,b.channel[q].reverse,n*components[q],dx[q],state[q],kind!=2 || !q);
         };
         for(int l=0;l<p.count;l++) pass(l,false);
         matrices.apply(h,s,p.readout.forward,n,state[0],paths,false);
@@ -372,6 +404,15 @@ static const char *prepare_impl(const Potential* p, const Frame* f, int n, int e
         if(!networks && shared_cutoff(*p)) run.packed=p;
         if(prepacked && !run.packed) throw std::invalid_argument("Invalid packed radial layout");
         run.prepacked=prepacked;
+        // An energy-only plan aliases x and z. A tiled body must never
+        // overwrite inputs required by the next batch of centers.
+        run.compact=n>Launch::chunk && run.derivatives && run.packed && p->count>2;
+        for (int i=1;run.compact && i+1<p->count;++i)
+            for (int q=0;q<3;++q) {
+                const auto& pmap=p->layers[i].projection[q];
+                if (pmap.reverse.hi || pmap.forward.hi || pmap.forward.n!=64 ||
+                    pmap.forward.k!=(q ? 256 : 192)) run.compact=false;
+            }
         run.matrices.collect(*p,run.derivatives);
         *bytes=run.layout(nullptr,n,e,p->width,p->count);
         check(cudaMalloc(&engine->workspace,*bytes));

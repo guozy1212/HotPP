@@ -216,6 +216,36 @@ def test_independent_knot_spacing_and_energy_workspace(monkeypatch):
 
 
 @_GPU
+@pytest.mark.parametrize("spacing", [2.60, 3.70])
+def test_native_body_tile_boundary(runtime_factory, spacing):
+    """The final five centers must read global sources, including periodic images."""
+    reference, make = runtime_factory
+    n = 2048 + 5
+    rng = np.random.default_rng(927)
+    grid = np.indices((13, 13, 13)).reshape(3, -1).T[:n]
+    grid = grid[rng.permutation(n)]
+    atoms = Atoms(numbers=rng.choice([7, 31], n),
+                  positions=grid*spacing + rng.normal(0., .03, (n, 3)),
+                  cell=np.eye(3)*spacing*13, pbc=True)
+    frame = batch(atoms)
+    i, j = frame["idx_i"], frame["idx_j"]
+    assert len(i) > 16*n if spacing < 3 else len(i) < 16*n
+    assert torch.any((i < 2048) & (j >= 2048))
+    assert torch.any((j < 2048) & (i >= 2048))
+    assert torch.count_nonzero(frame["offset"]) > 0
+    engine = make(1)
+    reference.cuda()
+    for step in range(2):
+        if step:
+            # Reassign both tail and bulk centers. Replay the same graph.
+            frame = batch(atoms[rng.permutation(n)])
+        source = _device(frame)
+        result = _oracle(reference, source)
+        _check(engine(source), result, frame)
+        assert engine.captures == 1
+
+
+@_GPU
 def test_sparse_graph_with_long_rows_and_isolated_atoms(runtime_factory):
     """A low global edge count does not guarantee short individual CSR rows."""
     reference, make = runtime_factory
