@@ -1,0 +1,247 @@
+// Dense 64-channel body adjoint. Included once from messages.cu so that
+// the general radial evaluator and path definitions remain shared.
+#pragma once
+
+namespace {
+namespace dense {
+constexpr int C=64;
+constexpr unsigned full=0xffffffffu;
+
+// Pairing with the 11 messages, p=v.u and q=T u:
+// f0(a s + m.v + Z:T) + f1(b p + s l.u + o.q + v.Wu)
+//                     + f2(d q.u + s u.Ru + p n.u + q.Hu).
+// Absorb bI into W, dI into H, and symmetrize ONLY R. This is exact in
+// real arithmetic, including the two occurrences of u in the 220 path.
+struct Compact {
+    float a,l[3],m[3],n[3],o[3];
+    float r00,r01,r02,r11,r12,r22;
+    float w[3][3],h[3][3],z[3][3];
+};
+static_assert(sizeof(Compact)==46*sizeof(float));
+
+__device__ __forceinline__ Compact pack(const Adjoint& g) {
+    Compact a;
+    a.a=g.a;
+    a.r00=2.f*g.r[0][0]; a.r11=2.f*g.r[1][1]; a.r22=2.f*g.r[2][2];
+    a.r01=g.r[0][1]+g.r[1][0];
+    a.r02=g.r[0][2]+g.r[2][0];
+    a.r12=g.r[1][2]+g.r[2][1];
+    #pragma unroll
+    for(int k=0;k<3;++k) {
+        a.l[k]=g.l[k]; a.m[k]=g.m[k]; a.n[k]=g.n[k]; a.o[k]=g.o[k];
+        #pragma unroll
+        for(int b=0;b<3;++b) {
+            a.w[k][b]=g.w[k][b]+(k==b ? g.b : 0.f);
+            a.h[k][b]=g.h[k][b]+(k==b ? g.d : 0.f);
+            a.z[k][b]=g.z[k][b];
+        }
+    }
+    return a;
+}
+
+// Reduce four components in parallel. Lane 0..3 owns x, y, z and distance.
+__device__ __forceinline__ float reduce4(float x,float y,float z,float d,int lane) {
+    const bool hi=lane&1,last=lane&2;
+    const float a=(hi?y:x)+__shfl_xor_sync(full,hi?x:y,1);
+    const float b=(hi?d:z)+__shfl_xor_sync(full,hi?z:d,1);
+    float v=(last?b:a)+__shfl_xor_sync(full,last?a:b,2);
+    v+=__shfl_xor_sync(full,v,4);
+    v+=__shfl_xor_sync(full,v,8);
+    return v+__shfl_xor_sync(full,v,16);
+}
+
+// Stream one row of T through the VJP. Start scattering before forming
+// the other rows, so no full per-edge feature cotangent has to stay live.
+__device__ __forceinline__ float edge(Input x,Output dx,int j,int c,float4 u,const Compact& a,const Factors& f) {
+    const size_t base=size_t(j)*C;
+    const float s=__ldg(x.s+base+c);
+    const float *v=x.v+base*3+c;
+    const float vec[3]={__ldg(v),__ldg(v+C),__ldg(v+2*C)};
+    const float dir[3]={u.x,u.y,u.z};
+    const float p=dot3(vec,dir);
+    const float lu=dot3(a.l,dir),nu=dot3(a.n,dir);
+    const float ru[3]={a.r00*u.x+a.r01*u.y+a.r02*u.z,
+                       a.r01*u.x+a.r11*u.y+a.r12*u.z,
+                       a.r02*u.x+a.r12*u.y+a.r22*u.z};
+    const float uru=.5f*dot3(ru,dir);
+    const float f0=f.f[0],f1=f.f[1],f2=f.f[2];
+    atomicAdd(dx.s+base+c,a.a*f0 + lu*f1 + uru*f2);
+    float df0=a.a*s + dot3(a.m,vec);
+    float df1=s*lu,df2=s*uru + p*nu;
+    float du[3];
+    #pragma unroll
+    for(int b=0;b<3;++b) du[b]=(s*f1)*a.l[b]+f2*(s*ru[b]+p*a.n[b]+nu*vec[b]);
+    #pragma unroll
+    for(int k=0;k<3;++k) {
+        const float *src=x.t+9*base+3*k*C+c;
+        const float row[3]={__ldg(src),__ldg(src+C),__ldg(src+2*C)};
+        const float q=dot3(row,dir);
+        const float wu=dot3(a.w[k],dir),hu=dot3(a.h[k],dir);
+        const float dq=f1*a.o[k]+f2*hu;
+        atomicAdd(dx.v+3*base+k*C+c,f0*a.m[k]+f1*wu+(f2*nu)*dir[k]);
+        df0+=dot3(a.z[k],row);
+        df1+=vec[k]*wu+a.o[k]*q;
+        df2+=q*hu;
+        #pragma unroll
+        for(int b=0;b<3;++b) {
+            atomicAdd(dx.t+9*base+(3*k+b)*C+c,f0*a.z[k][b]+dq*dir[b]);
+            du[b]+=(f1*vec[k])*a.w[k][b]+(f2*q)*a.h[k][b]+dq*row[b];
+        }
+    }
+    return reduce4(du[0],du[1],du[2],f.df[0]*df0+f.df[1]*df1+f.df[2]*df2,c&31);
+}
+
+struct Entry { int e,j; float4 u; };
+
+__device__ __forceinline__ Entry load(const Geometry& g,const Radial& r,int pos,int end) {
+    Entry out={};
+    out.j=-1;
+    if(pos>=end) return out;
+    const int e=g.io[pos];
+    if(unsigned(e)>=unsigned(g.e)) return out;
+    out.e=e;
+    out.u=g.du[e];
+    if(out.u.w>=0.f && out.u.w<r.cutoff) out.j=g.j[e];
+    return out;
+}
+
+__device__ __forceinline__ Entry broadcast(const Entry& item,int k) {
+    Entry out;
+    out.e=__shfl_sync(full,item.e,k);
+    out.j=__shfl_sync(full,item.j,k);
+    out.u.x=__shfl_sync(full,item.u.x,k);
+    out.u.y=__shfl_sync(full,item.u.y,k);
+    out.u.z=__shfl_sync(full,item.u.z,k);
+    out.u.w=__shfl_sync(full,item.u.w,k);
+    return out;
+}
+
+struct LayerData {
+    Input x, z, state, weights;
+    Output dx;
+    const float *vw, *vb, *tw, *tb;
+};
+struct GateGrad { float plane[13][C]; };
+
+template<int D>
+__device__ __forceinline__ void gate_grad(const float* z, const float* incoming,
+                                       const float* weights, const float* bias,
+                                       int i, int c, GateGrad& out, int first) {
+    const int base = (i*D)*C+c;
+    float values[D], grads[D], norm=0.f, dot=0.f;
+    #pragma unroll
+    for(int a=0;a<D;++a) {
+        values[a]=z[base+a*C];
+        grads[a]=incoming[base+a*C];
+        norm += values[a]*values[a];
+        dot += grads[a]*values[a];
+    }
+    const float w=weights[c];
+    const float gate=1.f/(1.f+expf(-(w*norm + bias[c])));
+    const float scale=2.f*w*(dot*gate*(1.f-gate));
+    #pragma unroll
+    for(int a=0;a<D;++a)
+        out.plane[first+a][c]=gate*grads[a]+scale*values[a];
+}
+
+__device__ __forceinline__ void activation_grad(const LayerData& p, int i, int c, GateGrad& out) {
+    const int k=i*C+c;
+    const float value=p.z.s[k], s=1.f/(1.f+expf(-value));
+    out.plane[0][c]=p.state.s[k]*(s*(1.f+value*(1.f-s)));
+    gate_grad<3>(p.z.v,p.state.v,p.vw,p.vb,i,c,out,1);
+    gate_grad<9>(p.z.t,p.state.t,p.tw,p.tb,i,c,out,4);
+}
+
+// weights contains the FORWARD row-major [64, paths*64] weights. Dotting
+// along the leading index computes G = dZ @ W without storing its transpose.
+__device__ __forceinline__ Adjoint project(
+        Input weights, const GateGrad& dz, int c) {
+    Adjoint g={};
+    #pragma unroll 2
+    for(int k=0;k<C;++k) {
+        const float *ws=weights.s+k*3*C+c;
+        const float *wv=weights.v+k*4*C+c;
+        const float *wt=weights.t+k*4*C+c;
+        const float s=dz.plane[0][k];
+        g.a=__fmaf_rn(s,ws[0],g.a);
+        g.b=__fmaf_rn(s,ws[C],g.b);
+        g.d=__fmaf_rn(s,ws[2*C],g.d);
+        #pragma unroll
+        for(int a=0;a<3;++a) {
+            const float v=dz.plane[1+a][k];
+            g.l[a]=__fmaf_rn(v,wv[0],g.l[a]);
+            g.m[a]=__fmaf_rn(v,wv[C],g.m[a]);
+            g.n[a]=__fmaf_rn(v,wv[2*C],g.n[a]);
+            g.o[a]=__fmaf_rn(v,wv[3*C],g.o[a]);
+            #pragma unroll
+            for(int b=0;b<3;++b) {
+                const float t=dz.plane[4+3*a+b][k];
+                g.r[a][b]=__fmaf_rn(t,wt[0],g.r[a][b]);
+                g.w[a][b]=__fmaf_rn(t,wt[C],g.w[a][b]);
+                g.z[a][b]=__fmaf_rn(t,wt[2*C],g.z[a][b]);
+                g.h[a][b]=__fmaf_rn(t,wt[3*C],g.h[a][b]);
+            }
+        }
+    }
+    return g;
+}
+
+template<bool Shared>
+__global__ void body_vjp(Geometry g,Radial r,LayerData data){
+    __shared__ GateGrad dz;
+    const int i=blockIdx.x,c=threadIdx.x,lane=c%32;
+    const int begin=bound(g.ip[i],g.e),end=bound(g.ip[i+1],g.e);
+    if(begin>=end)return;
+    activation_grad(data,i,c,dz);
+    __syncthreads();
+    const auto a=pack(project(data.weights,dz,c));
+    for(int base=begin;base<end;base+=8){
+        int count=min(8,end-base);
+        auto strip=load(g,r,base+lane,base+count);
+        #pragma unroll 1
+        for(int k=0;k<count;++k){
+            auto v=broadcast(strip,k);
+            if(unsigned(v.j)<unsigned(g.n)){
+                const Factors f=lookup<64,true,Shared>(r,v.u.w,c,v.e,g.points);
+                float sum=edge(data.x,data.dx,v.j,c,v.u,a,f);
+                if(lane<4)atomicAdd(reinterpret_cast<float*>(g.grad+v.e)+lane,sum);
+            }
+        }
+    }
+}
+}
+} // namespace
+
+bool dense_message_backward(const Geometry& g, const Radial& r, const Layer& layer,
+                  const float* const* x, const float* const* z,
+                  const float* const* state, float* const* dx, cudaStream_t stream) {
+    using namespace dense;
+    if(g.c!=64 || g.e<16*g.n)return false;
+    if(g.n<1 || g.e<0 || !r.table || r.origin<1 || r.scale<0 ||
+       (!r.scale && r.origin!=g.e) || r.power<0 || r.power>16 ||
+       !(0.f<=r.start && r.start<r.cutoff && double(r.scale)*r.cutoff<=r.origin))
+        throw std::invalid_argument("Unexpected dense geometry or radial metadata");
+    for(int a=0;a<3;++a) {
+        const auto& f=layer.projection[a].forward;
+        const auto& b=layer.projection[a].reverse;
+        if(f.n!=C || f.k!=(a?4:3)*C || b.n!=f.k || b.k!=f.n ||
+           !f.w || b.bias || !x[a] || !z[a] || !state[a] || !dx[a] ||
+           (a && (!layer.gate_weight[a] || !layer.gate_bias[a])))
+            throw std::invalid_argument("Unexpected dense projection or gate");
+        // A compensated VJP has different arithmetic. Never silently mix it
+        // with this strictly FP32 path.
+        if(b.hi)return false;
+    }
+    const LayerData p{{x[0],x[1],x[2]},{z[0],z[1],z[2]},{state[0],state[1],state[2]},
+                   {layer.projection[0].forward.w,layer.projection[1].forward.w,layer.projection[2].forward.w},
+                   {dx[0],dx[1],dx[2]},layer.gate_weight[1],layer.gate_bias[1],
+                   layer.gate_weight[2],layer.gate_bias[2]};
+    for(int a=0,count=1;a<3;++a,count*=3)
+        if(cudaMemsetAsync(dx[a],0,sizeof(float)*size_t(g.n)*C*count,stream)!=cudaSuccess)
+            throw std::runtime_error("Cannot initialize dense feature adjoints");
+    if(g.points)body_vjp<true><<<g.n,C,0,stream>>>(g,r,p);
+    else body_vjp<false><<<g.n,C,0,stream>>>(g,r,p);
+    const auto error=cudaPeekAtLastError();
+    if(error!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(error));
+    return true;
+}

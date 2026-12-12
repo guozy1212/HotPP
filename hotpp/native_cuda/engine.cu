@@ -6,6 +6,7 @@
 #undef NDEBUG
 #endif
 #include "engine.h"
+#include "packed_linear.cuh"
 #include "exact_radial.cuh"
 #include <cub/device/device_scan.cuh>
 #include <algorithm>
@@ -188,6 +189,7 @@ struct Arena {
 constexpr int components[]={1,3,9};
 struct Tape {float *x[3]{}, *z[3]{};};
 struct Launch {
+    PackedMatrices matrices;
     Geometry g;
     const ExactRadial *networks=nullptr;
     const Potential *packed=nullptr;
@@ -240,6 +242,7 @@ struct Launch {
                 if (h+1<depth || q==0) tape[h].z[q]=derivatives ? a.get<float>(nc*components[q]) : temp[q];
             }
         }
+        matrices.layout(a);
         return a.size;
     }
     void execute(const Potential& p, Frame f, cudaStream_t s, cublasHandle_t h) {
@@ -281,36 +284,42 @@ struct Launch {
                 y[q]=y[q-1]+size_t(n)*components[q-1]*b.projection[q-1].forward.k;
             if(!back) {
                 for(int q=0;q<(kind==0 ? 1 : 3);q++)
-                    linear(h,s,b.channel[q].forward,n*components[q],state[q],a.x[q],false);
+                    matrices.apply(h,s,b.channel[q].forward,n*components[q],state[q],a.x[q],false);
                 message_forward(g,radial,kind,a.x,y,s);
             }
-            for(int q=0;q<(kind==2 ? 1 : 3);q++) {
+            // A fused VJP reads z until the last center completes. Keep dx
+            // in the unused paths arena so neighboring centers cannot race it.
+            const bool fused=back && kind==1 &&
+                dense_message_backward(g,radial,b,a.x,a.z,state,end_dx,s);
+            if(fused) dx=end_dx;
+            const int outputs=fused ? 0 : (kind==2 ? 1 : 3);
+            for(int q=0;q<outputs;q++) {
                 const Pair& map=b.projection[q];
                 const int d=components[q];
                 if(!back) {
-                    linear(h,s,map.forward,n*d,y[q],a.z[q],false);
+                    matrices.apply(h,s,map.forward,n*d,y[q],a.z[q],false);
                     const float* prev=(kind || !q) ? state[q] : nullptr;
                     activate(s,n,c,d,a.z[q],prev,b.gate_weight[q],b.gate_bias[q],
                              nullptr,state[q]);
                 } else {
                     activate(s,n,c,d,a.z[q],nullptr,b.gate_weight[q],b.gate_bias[q],
                              state[q],a.z[q]);
-                    linear(h,s,map.reverse,n*d,a.z[q],y[q],false);
+                    matrices.apply(h,s,map.reverse,n*d,a.z[q],y[q],false);
                 }
             }
             if(back) {
-                message_backward(g,radial,kind,a.x,y,dx,s);
+                if(!fused) message_backward(g,radial,kind,a.x,y,dx,s);
                 // The residual carries the previous adjoint, except for ranks
                 // absent at the readout. The embedding has no spatial gradient.
                 if(kind) for(int q=0;q<3;q++)
-                    linear(h,s,b.channel[q].reverse,n*components[q],dx[q],state[q],kind!=2 || !q);
+                    matrices.apply(h,s,b.channel[q].reverse,n*components[q],dx[q],state[q],kind!=2 || !q);
             }
         };
         for(int l=0;l<p.count;l++) pass(l,false);
-        linear(h,s,p.readout.forward,n,state[0],paths,false);
+        matrices.apply(h,s,p.readout.forward,n,state[0],paths,false);
         readout<<<blocks(n*32),B,0,s>>>(p,f,n,paths,derivatives);
         if(derivatives) {
-            linear(h,s,p.readout.reverse,n,paths,state[0],false);
+            matrices.apply(h,s,p.readout.reverse,n,paths,state[0],false);
             for(int l=p.count-1;l>=0;l--) pass(l,true);
             if(f.scaling) {
                 chain<true><<<blocks(g.e),B,0,s>>>(g,f,virial);
@@ -340,15 +349,19 @@ static const char *prepare_impl(const Potential* p, const Frame* f, int n, int e
         if(!networks && shared_cutoff(*p)) run.packed=p;
         if(prepacked && !run.packed) throw std::invalid_argument("Invalid packed radial layout");
         run.prepacked=prepacked;
+        run.matrices.collect(*p,run.derivatives);
         *bytes=run.layout(nullptr,n,e,p->width,p->count);
         check(cudaMalloc(&engine->workspace,*bytes));
         run.layout(static_cast<char*>(engine->workspace),n,e,p->width,p->count);
+        const bool packed_matrices=run.matrices.enqueue(owner);
         if(run.packed && !prepacked) {
             for(int l=0;l<p->count;++l) {
                 const auto& radial=p->layers[l].radial;
                 const int count=(radial.origin+1)*3*p->width;
                 pack_coefficients<<<blocks(count),B,0,owner>>>(radial.table,run.tables[l],count);
             }
+        }
+        if(packed_matrices || (run.packed && !prepacked)) {
             check(cudaGetLastError());
             check(cudaStreamSynchronize(owner));
         }

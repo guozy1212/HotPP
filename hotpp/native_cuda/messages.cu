@@ -1,7 +1,7 @@
 // Frozen rank-0/1/2 messages. Channel is the innermost index everywhere.
 // Forward and reverse read the current CSR and distance directly. Neither
 // an edge-by-channel workspace nor a saved angular product is needed.
-#include "abi.h"
+#include "engine.h"
 #include <stdexcept>
 
 namespace {
@@ -401,6 +401,8 @@ void run_forward(Geometry g, Radial r, Input x, Output y, cudaStream_t stream) {
     forward<K, C, Shared, Parallel><<<blocks, 128, 0, stream>>>(g, r, x, y);
 }
 
+#include "dense_forward.cuh"
+
 template<int C, bool Shared=false>
 void dispatch(Geometry g, Radial r, int kind, Input x, Input dy, Output out,
               cudaStream_t stream, bool reverse) {
@@ -408,6 +410,8 @@ void dispatch(Geometry g, Radial r, int kind, Input x, Input dy, Output out,
         if (kind == Start) run_forward<Start, C, Shared>(g, r, x, out, stream);
         else if (kind == End) run_forward<End, C, Shared>(g, r, x, out, stream);
         else if (C == 64 && g.e < 16*g.n) run_forward<Body, C, Shared, 2>(g, r, x, out, stream);
+        else if constexpr (C==64 && Shared)
+            dense_forward::body<<<2*g.n,128,0,stream>>>(g,r,x,out);
         else run_forward<Body, C, Shared>(g, r, x, out, stream);
     } else if (kind == Start) {
         backward<Start, C, Shared, true><<<g.n, C, 0, stream>>>(g, r, x, dy, out);
@@ -459,3 +463,5 @@ void message_backward(const Geometry& g, const Radial& r, int kind,
                       cudaStream_t stream) {
     run(g, r, kind, x, dy, dx, stream, true);
 }
+
+#include "dense_backward.cuh"
