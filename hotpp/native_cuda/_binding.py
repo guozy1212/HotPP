@@ -51,6 +51,10 @@ class Frame(ct.Structure):
                                        "scaling", "volume", "energy", "forces", "virial", "stress")]
 
 
+class Geometry64(ct.Structure):
+    _fields_ = [("positions", P), ("offsets", P)]
+
+
 @lru_cache(None)
 def library(arch):
     """Build only the selected SM. The shared object contains no model data."""
@@ -98,6 +102,9 @@ def bind(path):
         lib.hotpp_accepts_float4.restype = I
         lib.hotpp_prepare_float4.argtypes = lib.hotpp_prepare.argtypes
         lib.hotpp_prepare_float4.restype = ct.c_char_p
+    if hasattr(lib, "hotpp_prepare_geometry64"):
+        lib.hotpp_prepare_geometry64.argtypes = [*lib.hotpp_prepare.argtypes, Geometry64, I, P]
+        lib.hotpp_prepare_geometry64.restype = ct.c_char_p
     lib.hotpp_executable.argtypes = [P]
     lib.hotpp_executable.restype = P
     lib.hotpp_prepare.restype = lib.hotpp_replay.restype = ct.c_char_p

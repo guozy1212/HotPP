@@ -46,14 +46,16 @@ template<class T> struct Buffer {
 }  // namespace
 
 int main(int argc, char** argv) try {
-    require(argc == 3 && std::string(argv[2]).size() == 64,
-            "Usage: native_archive_runner model.hotpp trusted_sha256 < frames");
+    const bool wide=argc==4 && std::string(argv[3])=="double";
+    require((argc == 3 || wide) && std::string(argv[2]).size() == 64,
+            "Usage: native_archive_runner model.hotpp trusted_sha256 [double] < frames");
     int n, capacity, frames;
     require(bool(std::cin >> n >> capacity >> frames) && n > 0 && n <= 1024 &&
             capacity > 0 && capacity <= 65536 && frames > 0 && frames <= 100,
             "Invalid test fixture dimensions");
     Buffer<int64_t> z(n), src(capacity), dst(capacity);
     Buffer<float> pos(3*n), offsets(3*capacity), scaling(9), volume(1);
+    Buffer<double> pos64(3*n), offsets64(3*capacity);
     Buffer<double> energy(1);
     Buffer<float> forces(3*n), virial(9), stress(9);
     Frame frame{z.device, src.device, dst.device, pos.device, offsets.device, scaling.device,
@@ -63,6 +65,10 @@ int main(int argc, char** argv) try {
     auto plan = [&] {
         hotpp::offline::Model model(argv[1], argv[2]);
         elements = model.info().atomic_numbers;
+        if (wide) {
+            frame.positions = frame.offsets = nullptr;
+            return model.prepare(frame, n, capacity, nullptr, Geometry64{pos64.device, offsets64.device});
+        }
         return model.prepare(frame, n, capacity, nullptr);
     }();
     require(plan.executable() && plan.bytes() > 0, "Missing native plan");
@@ -75,13 +81,15 @@ int main(int argc, char** argv) try {
         z.read(n);
         for (auto number : z.host)
             require(std::binary_search(elements.begin(), elements.end(), number), "Unknown species");
-        pos.read(3*n);
+        if (wide) pos64.read(3*n);
+        else pos.read(3*n);
         src.read(edges, INT64_MIN);
         dst.read(edges);
         for (int j = 0; j < edges; ++j)
             require(src.host[j] >= 0 && src.host[j] < n && dst.host[j] >= 0 && dst.host[j] < n,
                     "Invalid directed edge");
-        offsets.read(3*edges);
+        if (wide) offsets64.read(3*edges);
+        else offsets.read(3*edges);
         scaling.read(9);
         plan.replay(nullptr);
         check(cudaStreamSynchronize(nullptr));

@@ -124,6 +124,32 @@ def test_native_grow_then_reuse(runtime_factory):
 
 @_GPU
 @pytest.mark.parametrize("radial_table", [False, "inline"])
+def test_native_large_translation_and_input_precision(radial_table):
+    from hotpp.native_cuda import NativeInference
+
+    atoms, model = _difference_case()
+    frame = batch(atoms)
+    ref = _oracle(copy.deepcopy(model).double(), frame)
+    engine = NativeInference(model.cuda(), properties=_PROPS, radial_table=radial_table)
+    data = _device(frame)
+    data["coordinate"] = data["coordinate"].double()
+    data["offset"] = data["offset"].double()
+    base = _check(engine(data), ref, frame)
+    assert engine.geometry_dtype == torch.float64
+    assert engine.inputs["offset"].dtype == torch.float64
+    shifted = dict(data, coordinate=data["coordinate"] + 2**19)
+    translated = _check(engine(shifted), ref, frame)
+    assert engine.captures == 1
+    torch.testing.assert_close(translated["forces"], base["forces"], atol=2e-5, rtol=1e-5)
+    single = dict(data, coordinate=data["coordinate"].float(), offset=data["offset"].float())
+    _check(engine(single), ref, frame)
+    assert engine.geometry_dtype == torch.float32 and engine.captures == 2
+    _check(engine(shifted), ref, frame)
+    assert engine.captures == 3
+
+
+@_GPU
+@pytest.mark.parametrize("radial_table", [False, "inline"])
 def test_native_public_api_and_radial_modes(radial_table):
     from hotpp.inference import PreparedInference
 
@@ -187,6 +213,40 @@ def test_independent_knot_spacing_and_energy_workspace(monkeypatch):
         torch.testing.assert_close(actual["energy_p"].cpu(), expected["energy"], atol=1e-4, rtol=0)
     assert full.captures == only.captures == 1
     assert only.workspace_bytes < full.workspace_bytes
+
+
+@_GPU
+def test_sparse_graph_with_long_rows_and_isolated_atoms(runtime_factory):
+    """A low global edge count does not guarantee short individual CSR rows."""
+    reference, make = runtime_factory
+    rng = np.random.default_rng(5598)
+    # 34 atoms within a ball of radius 1.8, plus 64 isolated atoms.
+    cloud = rng.uniform(-1., 1., (34, 3)) + 4.
+    far = np.indices((4, 4, 4)).reshape(3, -1).T * 7. + 14.
+    atoms = Atoms(numbers=rng.choice([7, 31], 98), positions=np.vstack((cloud, far)),
+                  cell=np.eye(3)*42., pbc=True)
+    frame = batch(atoms)
+    assert len(frame["idx_i"]) == 34 * 33 < 16 * len(atoms)
+    rt = make(1)
+    for step in (0., 5., 0.):
+        atoms.positions[0] = cloud[0] + step
+        frame = batch(atoms)
+        _check(rt(_device(frame)), _oracle(reference, frame), frame)
+    assert rt.captures == 1
+
+
+@_GPU
+def test_native_predict_atoms_preserves_geometry():
+    from hotpp.inference import PreparedInference
+
+    atoms, model = _difference_case()
+    engine = PreparedInference(model.cuda(), backend="native_cuda",
+                               properties=_PROPS, radial_table="inline")
+    expected = engine.predict_atoms(atoms)
+    atoms.translate([2**18, 0., 0.])
+    shifted = engine.predict_atoms(atoms)
+    assert engine.native.geometry_dtype == torch.float64 and engine.captures == 1
+    torch.testing.assert_close(shifted["forces_p"], expected["forces_p"], atol=2e-5, rtol=1e-5)
 
 
 @_GPU

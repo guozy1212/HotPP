@@ -186,17 +186,47 @@ __device__ __forceinline__ Adjoint project(
     return g;
 }
 
-template<bool Shared>
+// Each of the two warps reduces 32 channels into four lanes. Store one
+// result per warp, then add both to the geometry adjoint left by deeper
+// layers, once per edge. Each row tile needs a single barrier in the
+// common case of <=32 neighbors. Disjoint rows own disjoint edge IDs.
+struct alignas(16) EdgeTile {
+    float sums[2][32][4];
+    int ids[32];
+
+    __device__ __forceinline__ void put(int k,int c,int e,float value) {
+        if(c==0) ids[k]=e;
+        if((c&31)<4) sums[c>>5][k][c&31]=value;
+    }
+    __device__ __forceinline__ void flush(float4* grad,int count) const {
+        const int k=threadIdx.x;
+        if(k<count) {
+            const int e=ids[k];
+            if(e>=0) {
+                float4 a=grad[e];
+                a.x+=sums[0][k][0]+sums[1][k][0];
+                a.y+=sums[0][k][1]+sums[1][k][1];
+                a.z+=sums[0][k][2]+sums[1][k][2];
+                a.w+=sums[0][k][3]+sums[1][k][3];
+                grad[e]=a;
+            }
+        }
+    }
+};
+
+template<bool Shared, bool Tiled=false>
 __global__ void body_vjp(Geometry g,Radial r,LayerData data){
     __shared__ GateGrad dz;
+    __shared__ EdgeTile tile;
     const int i=blockIdx.x,c=threadIdx.x,lane=c%32;
     const int begin=bound(g.ip[i],g.e),end=bound(g.ip[i+1],g.e);
     if(begin>=end)return;
     activation_grad(data,i,c,dz);
     __syncthreads();
     const auto a=pack(project(data.weights,dz,c));
-    for(int base=begin;base<end;base+=8){
-        int count=min(8,end-base);
+    constexpr int strip_size = Tiled ? 32 : 8;
+    for(int base=begin;base<end;base+=strip_size){
+        int count=min(strip_size,end-base);
         auto strip=load(g,r,base+lane,base+count);
         #pragma unroll 1
         for(int k=0;k<count;++k){
@@ -204,8 +234,16 @@ __global__ void body_vjp(Geometry g,Radial r,LayerData data){
             if(unsigned(v.j)<unsigned(g.n)){
                 const Factors f=lookup<64,true,Shared>(r,v.u.w,c,v.e,g.points);
                 float sum=edge(data.x,data.dx,v.j,c,v.u,a,f);
-                if(lane<4)atomicAdd(reinterpret_cast<float*>(g.grad+v.e)+lane,sum);
+                if constexpr(Tiled) tile.put(k,c,v.e,sum);
+                else if(lane<4) atomicAdd(reinterpret_cast<float*>(g.grad+v.e)+lane,sum);
+            } else if constexpr(Tiled) {
+                if(c==0) tile.ids[k]=-1;
             }
+        }
+        if constexpr(Tiled) {
+            __syncthreads();
+            tile.flush(g.grad,count);
+            if(end-base>strip_size) __syncthreads();
         }
     }
 }
@@ -216,7 +254,7 @@ bool dense_message_backward(const Geometry& g, const Radial& r, const Layer& lay
                   const float* const* x, const float* const* z,
                   const float* const* state, float* const* dx, cudaStream_t stream) {
     using namespace dense;
-    if(g.c!=64 || g.e<16*g.n)return false;
+    if(g.c!=64 || (g.e<16*g.n && !g.points))return false;
     if(g.n<1 || g.e<0 || !r.table || r.origin<1 || r.scale<0 ||
        (!r.scale && r.origin!=g.e) || r.power<0 || r.power>16 ||
        !(0.f<=r.start && r.start<r.cutoff && double(r.scale)*r.cutoff<=r.origin))
@@ -239,7 +277,8 @@ bool dense_message_backward(const Geometry& g, const Radial& r, const Layer& lay
     for(int a=0,count=1;a<3;++a,count*=3)
         if(cudaMemsetAsync(dx[a],0,sizeof(float)*size_t(g.n)*C*count,stream)!=cudaSuccess)
             throw std::runtime_error("Cannot initialize dense feature adjoints");
-    if(g.points)body_vjp<true><<<g.n,C,0,stream>>>(g,r,p);
+    if(g.e<16*g.n)body_vjp<true,true><<<g.n,C,0,stream>>>(g,r,p);
+    else if(g.points)body_vjp<true><<<g.n,C,0,stream>>>(g,r,p);
     else body_vjp<false><<<g.n,C,0,stream>>>(g,r,p);
     const auto error=cudaPeekAtLastError();
     if(error!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(error));

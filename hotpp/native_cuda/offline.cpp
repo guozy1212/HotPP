@@ -365,18 +365,28 @@ const Info& Model::info() const { return state_->info; }
 const Potential& Model::potential() const { return state_->p; }
 
 Plan Model::prepare(const Frame& f, int n, int capacity, cudaStream_t stream) const {
+    return prepare(f,n,capacity,stream,Geometry64{});
+}
+
+Plan Model::prepare(const Frame& f, int n, int capacity, cudaStream_t stream,
+                    Geometry64 wide) const {
     current_device(state_->device);
     require(n>0 && capacity>0 && capacity<INT32_MAX/3 &&
             std::size_t(n)*info().width*51<INT32_MAX,"Invalid frame dimensions");
-    require(f.species && f.src && f.dst && f.positions && f.offsets &&
+    const bool use_double=wide.positions || wide.offsets;
+    require(f.species && f.src && f.dst &&
+            (use_double ? (wide.positions && wide.offsets) : (f.positions && f.offsets)) &&
             (f.energy || f.forces || f.virial || f.stress) &&
             (!(f.virial || f.stress) || f.scaling) && (!f.stress || f.volume),
             "Incomplete native device frame");
     auto plan = std::make_shared<PlanState>();
     plan->model = state_;
     plan->stream = stream;
-    if (auto error=hotpp_prepare(&state_->p,&f,n,capacity,stream,&plan->graph,&plan->bytes))
-        throw std::runtime_error(error);
+    const char* error=use_double ?
+        hotpp_prepare_geometry64(&state_->p,&f,n,capacity,stream,&plan->graph,&plan->bytes,
+                                 wide,0,nullptr) :
+        hotpp_prepare(&state_->p,&f,n,capacity,stream,&plan->graph,&plan->bytes);
+    if (error) throw std::runtime_error(error);
     return Plan(std::move(plan));
 }
 

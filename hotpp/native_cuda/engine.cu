@@ -14,6 +14,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -52,8 +53,14 @@ __global__ void pack_coefficients(const float *src, float4 *dst, int count) {
     const float *p=src+(i/stride)*4*stride+i%stride;
     dst[i]=make_float4(p[0],p[stride],p[2*stride],p[3*stride]);
 }
-template<bool Shared>
-__global__ void histogram(Geometry g, Frame f, Radial grid) {
+// Subtract in the input precision. Rounding each absolute coordinate
+// separately can lose much of a short bond in a large periodic cell.
+__device__ float3 displacement(Geometry64 wide,int i,int j,int e) {
+    const double *a=wide.positions+3*i, *b=wide.positions+3*j, *t=wide.offsets+3*e;
+    return make_float3(float(b[0]+t[0]-a[0]),float(b[1]+t[1]-a[1]),float(b[2]+t[2]-a[2]));
+}
+template<bool Shared, bool Wide>
+__global__ void histogram(Geometry g, Frame f, Radial grid, Geometry64 wide) {
     const int e = blockIdx.x*blockDim.x + threadIdx.x;
     if (e >= g.e) return;
     const int64_t src = f.src[e];
@@ -65,10 +72,16 @@ __global__ void histogram(Geometry g, Frame f, Radial grid) {
     const int i = g.i[e] = src, j = g.j[e] = dst;
     reinterpret_cast<int2*>(g.grad)[e] =
         make_int2(atomicAdd(g.ip+i,1), atomicAdd(g.jp+j,1));
-    const float3 a=transform(load3(f.positions,i),f.scaling);
-    const float3 b=transform(load3(f.positions,j),f.scaling);
-    const float3 t=transform(load3(f.offsets,e),f.scaling);
-    const float x=b.x+t.x-a.x, y=b.y+t.y-a.y, z=b.z+t.z-a.z;
+    float3 dr;
+    if constexpr(Wide) {
+        dr=transform(displacement(wide,i,j,e),f.scaling);
+    } else {
+        const float3 a=transform(load3(f.positions,i),f.scaling);
+        const float3 b=transform(load3(f.positions,j),f.scaling);
+        const float3 t=transform(load3(f.offsets,e),f.scaling);
+        dr=make_float3(b.x+t.x-a.x,b.y+t.y-a.y,b.z+t.z-a.z);
+    }
+    const float x=dr.x, y=dr.y, z=dr.z;
     const float r=sqrtf(x*x+y*y+z*z);
     assert(r>0.f && isfinite(r));
     g.du[e]=make_float4(x/r,y/r,z/r,r);
@@ -119,7 +132,7 @@ __global__ void readout(Potential p, Frame f, int n, float* z, bool backward) {
     }
 }
 template<bool strain>
-__global__ void chain(Geometry g, Frame f, double* virial) {
+__global__ void chain(Geometry g, Frame f, double* virial, Geometry64 wide) {
     const int e=blockIdx.x*blockDim.x+threadIdx.x;
     if (e >= g.e || g.i[e]<0) return;
     const int i=g.i[e],j=g.j[e];
@@ -131,9 +144,11 @@ __global__ void chain(Geometry g, Frame f, double* virial) {
     if (strain) {
         #pragma unroll
         for (int q=0;q<3;q++) {
-            const float r=f.positions[3*j+q]+f.offsets[3*e+q]-f.positions[3*i+q];
+            const double r=wide.positions ?
+                wide.positions[3*j+q]+wide.offsets[3*e+q]-wide.positions[3*i+q] :
+                double(f.positions[3*j+q]+f.offsets[3*e+q]-f.positions[3*i+q]);
             #pragma unroll
-            for (int k=0;k<3;k++) atomicAdd(virial+q*3+k,-double(r)*dr[k]);
+            for (int k=0;k<3;k++) atomicAdd(virial+q*3+k,-r*dr[k]);
         }
     }
     if(f.forces && i!=j) {
@@ -190,6 +205,7 @@ constexpr int components[]={1,3,9};
 struct Tape {float *x[3]{}, *z[3]{};};
 struct Launch {
     PackedMatrices matrices;
+    Geometry64 wide{};
     Geometry g;
     const ExactRadial *networks=nullptr;
     const Potential *packed=nullptr;
@@ -252,8 +268,14 @@ struct Launch {
         if(f.scaling) check(cudaMemsetAsync(virial,0,9*sizeof(double),s));
         check(cudaMemsetAsync(g.ip,0,(n+1)*sizeof(int),s));
         check(cudaMemsetAsync(g.jp,0,(n+1)*sizeof(int),s));
-        if(packed) histogram<true><<<blocks(g.e),B,0,s>>>(g,f,p.layers[0].radial);
-        else histogram<false><<<blocks(g.e),B,0,s>>>(g,f,p.layers[0].radial);
+        auto geometry=[&](auto shared) {
+            constexpr bool reuse=decltype(shared)::value;
+            const Radial r=p.layers[0].radial;
+            if(wide.positions) histogram<reuse,true><<<blocks(g.e),B,0,s>>>(g,f,r,wide);
+            else histogram<reuse,false><<<blocks(g.e),B,0,s>>>(g,f,r,wide);
+        };
+        if(packed) geometry(std::true_type{});
+        else geometry(std::false_type{});
         for (int* counts : {g.ip,g.jp}) {
             check(cub::DeviceScan::ExclusiveSum(scan,scan_size,counts,counts,n+1,s));
         }
@@ -322,10 +344,10 @@ struct Launch {
             matrices.apply(h,s,p.readout.reverse,n,paths,state[0],false);
             for(int l=p.count-1;l>=0;l--) pass(l,true);
             if(f.scaling) {
-                chain<true><<<blocks(g.e),B,0,s>>>(g,f,virial);
+                chain<true><<<blocks(g.e),B,0,s>>>(g,f,virial,wide);
                 finish<<<1,9,0,s>>>(f,virial);
             } else {
-                chain<false><<<blocks(g.e),B,0,s>>>(g,f,nullptr);
+                chain<false><<<blocks(g.e),B,0,s>>>(g,f,nullptr,wide);
             }
         }
         check(cudaGetLastError());
@@ -337,13 +359,14 @@ thread_local std::string error;
 extern "C" int hotpp_abi_version() { return 1; }
 static const char *prepare_impl(const Potential* p, const Frame* f, int n, int e,
                                     cudaStream_t owner, void **result, size_t *bytes,
-                                    const ExactRadial* networks, bool prepacked) {
+                                    const ExactRadial* networks, bool prepacked, Geometry64 wide={}) {
     try {
         if(n<=0 || e<=0 || p->count<2 || p->width<=0 || size_t(n)*p->width*51>=INT32_MAX ||
            e>=INT32_MAX/3) throw std::invalid_argument("Invalid native CUDA dimensions");
         auto engine=std::make_unique<Engine>();
         Build b;
         Launch run;
+        run.wide=wide;
         run.networks=networks;
         run.derivatives=f->forces || f->scaling;
         if(!networks && shared_cutoff(*p)) run.packed=p;
@@ -388,6 +411,13 @@ extern "C" const char *hotpp_prepare_exact(const Potential* p, const Frame* f, i
 }
 extern "C" int hotpp_accepts_float4(const Potential* p) {
     return p && p->layers && p->count>=2 && shared_cutoff(*p);
+}
+extern "C" const char *hotpp_prepare_geometry64(const Potential* p, const Frame* f,
+                                    int n, int e, cudaStream_t owner, void **result, size_t *bytes,
+                                    Geometry64 wide, int prepacked, const void *networks) {
+    if(!wide.positions || !wide.offsets) return "Missing double position or offset buffer";
+    return prepare_impl(p,f,n,e,owner,result,bytes,static_cast<const ExactRadial*>(networks),
+                        prepacked!=0,wide);
 }
 extern "C" const char *hotpp_prepare_float4(const Potential* p, const Frame* f, int n, int e,
                                     cudaStream_t stream, void **result, size_t *bytes) {

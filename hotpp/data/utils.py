@@ -35,7 +35,10 @@ class AtomsDataset(Dataset, abc.ABC):
         properties=["energy", "forces"],
         spin=False,
         ground_energy=None,
+        geometry_dtype=None,
     ):
+        if geometry_dtype is None:
+            geometry_dtype = EnvPara.FLOAT_PRECISION
         dim = len(atoms.get_cell())
         idx_i, idx_j, offset = neighbor_list(
             "ijS", atoms, cutoff, self_interaction=False
@@ -46,10 +49,10 @@ class AtomsDataset(Dataset, abc.ABC):
             "atomic_number": torch.tensor(atoms.numbers, dtype=torch.long),
             "idx_i": torch.tensor(idx_i, dtype=torch.long),
             "idx_j": torch.tensor(idx_j, dtype=torch.long),
-            "coordinate": torch.tensor(atoms.positions, dtype=EnvPara.FLOAT_PRECISION),
+            "coordinate": torch.tensor(atoms.positions, dtype=geometry_dtype),
             "n_atoms": torch.tensor([len(atoms)], dtype=torch.long),
             "n_edges": torch.tensor([len(idx_i)], dtype=torch.long),
-            "offset": torch.tensor(offset, dtype=EnvPara.FLOAT_PRECISION),
+            "offset": torch.tensor(offset, dtype=geometry_dtype),
             "cell": torch.tensor(atoms.get_cell().reshape(1, 3, 3), dtype=EnvPara.FLOAT_PRECISION),
         }
 

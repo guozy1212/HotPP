@@ -174,7 +174,8 @@ def test_cpp_archive_rejects_corruption(tmp_path):
 @pytest.mark.skipif(not _RUNNER or os.getenv("HOTPP_TEST_CUDA") != "1",
                     reason="set HOTPP_TEST_CUDA=1 and HOTPP_NATIVE_ARCHIVE_RUNNER")
 @pytest.mark.parametrize("compensated", [False, True])
-def test_cpp_archive_replay_against_fp64(tmp_path, compensated):
+@pytest.mark.parametrize("wide", [False, True])
+def test_cpp_archive_replay_against_fp64(tmp_path, compensated, wide):
     model = _model(64)
     frames = _frames()
     n = len(frames["left"]["atomic_number"])
@@ -184,7 +185,9 @@ def test_cpp_archive_replay_against_fp64(tmp_path, compensated):
     for frame in frames.values():
         # The ordinary FP64 oracle and the C++ reader see identical geometry.
         for key, tensor in frame.items():
-            if tensor.is_floating_point():
+            if wide and key in ("coordinate", "offset"):
+                frame[key] = tensor.double() + (2**18 if key == "coordinate" else 0.)
+            elif tensor.is_floating_point():
                 frame[key] = tensor.float().double()
         print(len(frame["idx_i"]), frame["volume"].item(), file=request)
         for key in ("atomic_number", "coordinate", "idx_i", "idx_j", "offset", "scaling"):
@@ -192,7 +195,8 @@ def test_cpp_archive_replay_against_fp64(tmp_path, compensated):
     refs = _references(model, frames)
     path = tmp_path / "model.hotpp"
     sha = export_model(model, path, compensated=compensated)
-    result = subprocess.run([_RUNNER, path, sha], input=request.getvalue(),
+    command = [_RUNNER, path, sha] + (["double"] if wide else [])
+    result = subprocess.run(command, input=request.getvalue(),
                             capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stderr
     lines = result.stdout.splitlines()

@@ -52,6 +52,8 @@ public:
     // and supported atomic numbers, and keep the preparation device current.
     // The returned plan retains all model allocations. Use one plan per stream.
     Plan prepare(const Frame& frame, int atoms, int capacity, cudaStream_t stream) const;
+    Plan prepare(const Frame& frame, int atoms, int capacity, cudaStream_t stream,
+                 Geometry64 wide) const;
 private:
     std::shared_ptr<ModelState> state_;
 };

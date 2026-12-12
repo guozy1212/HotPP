@@ -6,7 +6,7 @@ import weakref
 
 import torch
 
-from ._binding import Frame, P, Weights, library
+from ._binding import Frame, Geometry64, P, Weights, library
 
 
 def _check(error):
@@ -45,6 +45,7 @@ class NativeInference:
             raise ValueError("NativeInference requires a single-device CUDA FP32 model")
         self.cutoff = float(model.cutoff)
         self.capacity = self.captures = self.n = self.workspace_bytes = 0
+        self.geometry_dtype = None
         self._finalizer = None
         with torch.cuda.device(self.device):
             major, minor = torch.cuda.get_device_capability()
@@ -62,6 +63,7 @@ class NativeInference:
         child = copy.copy(self)
         child._stream = torch.cuda.current_stream(self.device)
         child.capacity = child.captures = child.n = child.workspace_bytes = 0
+        child.geometry_dtype = None
         child._finalizer = child._handle = None
         child._inputs = child._outputs = None
         return child
@@ -80,7 +82,7 @@ class NativeInference:
             raise RuntimeError("Missing native CUDA graph")
         return self._lib.hotpp_executable(self._handle)
 
-    def _prepare(self, n, edges):
+    def _prepare(self, n, edges, geometry_dtype):
         multiple = self.capacity_multiple
         cap = max(1,math.ceil(edges*self.capacity_factor/multiple))*multiple
         if cap >= (2**31-1)//3 or n*self._weights.potential.width*51 >= 2**31-1:
@@ -92,7 +94,8 @@ class NativeInference:
             return torch.empty(shape, dtype=dtype, device=self.device)
 
         raw = dict(atomic_number=empty(n,dtype=torch.long), idx_i=empty(cap,dtype=torch.long),
-                   idx_j=empty(cap,dtype=torch.long), coordinate=empty(n,3), offset=empty(cap,3))
+                   idx_j=empty(cap,dtype=torch.long), coordinate=empty(n,3,dtype=geometry_dtype),
+                   offset=empty(cap,3,dtype=geometry_dtype))
         if self.strain:
             raw["scaling"] = empty(1,3,3)
         if "stress" in self.properties:
@@ -111,7 +114,12 @@ class NativeInference:
         handle, size = P(), ct.c_size_t()
         args = (ct.byref(self._weights.potential), ct.byref(frame), n, cap,
                 self._stream.cuda_stream, ct.byref(handle), ct.byref(size))
-        if self._weights.exact is not None:
+        if geometry_dtype == torch.float64:
+            wide = Geometry64(ptrs["coordinate"], ptrs["offset"])
+            frame.coordinate = frame.offset = None
+            _check(self._lib.hotpp_prepare_geometry64(
+                *args, wide, self._weights.vector_tables, self._weights.exact))
+        elif self._weights.exact is not None:
             _check(self._lib.hotpp_prepare_exact(*args, self._weights.exact))
         elif self._weights.vector_tables:
             _check(self._lib.hotpp_prepare_float4(*args))
@@ -122,6 +130,7 @@ class NativeInference:
         self._inputs, self._outputs = raw, outputs
         self.n, self.capacity, self._active = n, cap, cap
         self.workspace_bytes = size.value
+        self.geometry_dtype = geometry_dtype
         self.captures += 1
 
     @torch.no_grad()
@@ -145,8 +154,12 @@ class NativeInference:
                     tensor.dtype not in types or tensor.layout != torch.strided):
                 raise ValueError(f"Invalid native input {key} (expected {shape} on {self.device})")
         with torch.cuda.device(self.device):
-            if self.n != n or e > self.capacity:
-                self._prepare(n,e)
+            wide = (batch["coordinate"].dtype == torch.float64 or batch["offset"].dtype == torch.float64)
+            if wide and not hasattr(self._lib, "hotpp_prepare_geometry64"):
+                raise RuntimeError("Rebuild the native library to preserve double-precision input geometry")
+            dtype = torch.float64 if wide else torch.float32
+            if self.n != n or e > self.capacity or dtype != self.geometry_dtype:
+                self._prepare(n,e,dtype)
             for key, target in self._inputs.items():
                 if key in ("idx_i","idx_j","offset"):
                     target = target[:e]

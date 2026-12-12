@@ -569,14 +569,17 @@ class PreparedInference:
         if not len(atoms):
             raise ValueError("predict_atoms expects a nonempty ASE structure")
         # Never request labels from the attached ASE calculator.
-        frame = AtomsDataset.atoms_to_data(atoms, self.cutoff, properties=())
+        geometry_dtype = torch.float64 if self.backend == "native_cuda" else None
+        frame = AtomsDataset.atoms_to_data(atoms, self.cutoff, properties=(),
+                                          geometry_dtype=geometry_dtype)
         batch = atoms_collate_fn([frame])
         batch["scaling"] = torch.eye(3, dtype=self.model_dtype).unsqueeze(0)
         if "stress" in self.properties:
             batch["volume"] = torch.tensor([atoms.get_volume()], dtype=self.model_dtype)
         inputs = {
             key: value.to(device=self.model_device,
-                          dtype=self.model_dtype if value.is_floating_point() else value.dtype)
+                          dtype=geometry_dtype if geometry_dtype and key in ("coordinate", "offset")
+                          else self.model_dtype if value.is_floating_point() else value.dtype)
             for key, value in batch.items()
         }
         with torch.enable_grad():

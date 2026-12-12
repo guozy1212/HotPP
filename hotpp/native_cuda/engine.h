@@ -26,6 +26,12 @@ struct Frame {
     float *forces, *virial, *stress;
 };
 
+// Optional double input storage. Use positions and offsets together in
+// place of the corresponding FP32 fields of Frame. Scaling stays FP32.
+struct Geometry64 {
+    const double *positions, *offsets;
+};
+
 // Try to consume a body activation, projection and message adjoint at once.
 // On false no work has been enqueued and the caller uses the general path.
 bool dense_message_backward(const Geometry&, const Radial&, const Layer&,
@@ -34,6 +40,9 @@ bool dense_message_backward(const Geometry&, const Radial&, const Layer&,
 
 extern "C" {
 int hotpp_abi_version();
+const char *hotpp_prepare_geometry64(const Potential*, const Frame*, int n, int capacity,
+                                    cudaStream_t, void **instance, size_t *bytes,
+                                    Geometry64, int float4_tables, const void *exact_radial);
 // Optional. Query with ordinary metadata, then supply all radial tables
 // as contiguous [interval,rank,channel,4] arrays to hotpp_prepare_float4.
 int hotpp_accepts_float4(const Potential*);
