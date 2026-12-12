@@ -149,6 +149,47 @@ def test_native_public_api_and_radial_modes(radial_table):
 
 
 @_GPU
+def test_independent_knot_spacing_and_energy_workspace(monkeypatch):
+    """One finer layer must not change the other layers' interval indices."""
+    from hotpp.native_cuda import NativeInference, _binding
+    original = _binding.build_radial
+    scales = []
+
+    def mixed_grid(node):
+        grid = original(node)
+        if len(scales) == 1:
+            # Split each cubic p(t) into p(t/2) and p(1/2+t/2) exactly.
+            a, b, c, d = grid.table[:-1].double().unbind(1)
+            low = torch.stack((a, b/2, c/4, d/8), dim=1)
+            high = torch.stack((a+b/2+c/4+d/8, b/2+c/2+3*d/8,
+                                c/4+3*d/8, d/8), dim=1)
+            table = torch.stack((low, high), dim=1).flatten(0, 1).float()
+            origin = grid.table[-1:].clone()
+            origin[:, 1].mul_(.5)
+            grid.table = torch.cat((table, origin))
+            grid.scale *= 2
+        scales.append(grid.scale)
+        return grid
+
+    monkeypatch.setattr(_binding, "build_radial", mixed_grid)
+    model = _model(64).cuda()
+    full = NativeInference(model, properties=_PROPS, radial_table="inline")
+    assert len(set(scales)) > 1
+    scales.clear()
+    only = NativeInference(model, properties=("energy",), radial_table="inline")
+    reference = copy.deepcopy(model).cpu().double()
+    for name in ("left", "right", "tilted", "isolated"):
+        frame = _frames()[name]
+        expected = _oracle(reference, frame)
+        _check(full(_device(frame)), expected, frame)
+        actual = only(_device(frame))
+        assert set(actual) == {"energy_p"}
+        torch.testing.assert_close(actual["energy_p"].cpu(), expected["energy"], atol=1e-4, rtol=0)
+    assert full.captures == only.captures == 1
+    assert only.workspace_bytes < full.workspace_bytes
+
+
+@_GPU
 @pytest.mark.parametrize("spacing", [3.57, 2.51])
 @pytest.mark.parametrize("compensated", [False, True])
 def test_native_production_width_dynamic_density(runtime_factory, spacing, compensated):

@@ -30,7 +30,29 @@ __device__ float3 transform(float3 a, const float* s) {
 __device__ float3 load3(const float* p, int i) {
     return reinterpret_cast<const float3*>(p)[i];
 }
-__global__ void histogram(Geometry g, Frame f) {
+// The adaptive grid may be finer in some layers. Only the analytic
+// envelope and its derivative are independent of knot spacing.
+bool shared_cutoff(const Potential& p) {
+    const Radial& r=p.layers[0].radial;
+    if(p.width!=64 || r.scale<=0 || r.origin<=0 || r.origin>=INT32_MAX/(12*p.width))
+        return false;
+    for(int i=1;i<p.count;++i) {
+        const Radial& t=p.layers[i].radial;
+        if(t.scale<=0 || t.origin<=0 || t.origin>=INT32_MAX/(12*p.width) ||
+           t.power!=r.power ||
+           t.cutoff!=r.cutoff || t.start!=r.start) return false;
+    }
+    return true;
+}
+__global__ void pack_coefficients(const float *src, float4 *dst, int count) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=count) return;
+    constexpr int stride=3*64;
+    const float *p=src+(i/stride)*4*stride+i%stride;
+    dst[i]=make_float4(p[0],p[stride],p[2*stride],p[3*stride]);
+}
+template<bool Shared>
+__global__ void histogram(Geometry g, Frame f, Radial grid) {
     const int e = blockIdx.x*blockDim.x + threadIdx.x;
     if (e >= g.e) return;
     const int64_t src = f.src[e];
@@ -49,6 +71,12 @@ __global__ void histogram(Geometry g, Frame f) {
     const float r=sqrtf(x*x+y*y+z*z);
     assert(r>0.f && isfinite(r));
     g.du[e]=make_float4(x/r,y/r,z/r,r);
+    if constexpr (Shared) {
+        if(r < grid.cutoff) {
+            const float2 w=hotpp_exact::envelope(grid,r);
+            g.points[e]={w.x,w.y};
+        }
+    }
 }
 __global__ void reorder(Geometry g) {
     const int e=blockIdx.x*blockDim.x+threadIdx.x;
@@ -162,6 +190,12 @@ struct Tape {float *x[3]{}, *z[3]{};};
 struct Launch {
     Geometry g;
     const ExactRadial *networks=nullptr;
+    const Potential *packed=nullptr;
+    // Standard ABI callers supply [interval,coefficient,rank,channel].
+    // A vector-ready caller can share a single immutable copy across graphs.
+    bool prepacked=false;
+    std::vector<float4*> tables;
+    bool derivatives=true;
     float *radial_scratch=nullptr;
     std::vector<Tape> tape;
     float *state[3], *temp[3], *paths;
@@ -172,13 +206,22 @@ struct Launch {
     size_t layout(char* ptr, int n, int e, int c, int depth) {
         Arena a{ptr};
         g={n,e,c,a.get<int>(e),a.get<int>(e),a.get<int>(n+1),a.get<int>(e),
-           a.get<int>(n+1),a.get<int>(e),a.get<float4>(e),a.get<float4>(e)};
+           a.get<int>(n+1),a.get<int>(e),a.get<float4>(e),a.get<float4>(e),
+           packed ? a.get<RadialPoint>(e) : nullptr};
+        if(packed && !prepacked) {
+            tables.resize(depth);
+            for(int l=0;l<depth;++l)
+                tables[l]=a.get<float4>(size_t(packed->layers[l].radial.origin+1)*3*c);
+        }
         if(!ptr) check(cub::DeviceScan::ExclusiveSum(nullptr,scan_size,g.ip,g.ip,n+1));
         scan=a.get<char>(scan_size);
         blas=a.get<char>(blas_size);
         virial=a.get<double>(9);
         const size_t nc=size_t(n)*c;
-        paths=a.get<float>(nc*51);
+        // At the last block the adjoints occupy only three scalar paths.
+        // Reserve 13 more slots there for the input gradients. In deeper
+        // networks all 16 fit in the regular 51-slot path buffer.
+        paths=a.get<float>(nc*(depth>2 ? 51 : derivatives ? 16 : 13));
         if(networks) {
             size_t bytes=0;
             for(int l=0;l<depth;l++)
@@ -187,26 +230,27 @@ struct Launch {
         }
         for(int q=0;q<3;q++) {
             state[q]=a.get<float>(nc*components[q]);
-            temp[q]=a.get<float>(nc*components[q]);
+            temp[q]=derivatives ? nullptr : a.get<float>(nc*components[q]);
         }
         tape.resize(depth);
         for(int h=0;h<depth;h++) {
             for(int q=0;q<3;q++) {
-                if (h>0 || q==0) tape[h].x[q]=a.get<float>(nc*components[q]);
-                if (h+1<depth || q==0) tape[h].z[q]=a.get<float>(nc*components[q]);
+                // Without a VJP, no feature needs to survive its layer.
+                if (h>0 || q==0) tape[h].x[q]=derivatives ? a.get<float>(nc*components[q]) : temp[q];
+                if (h+1<depth || q==0) tape[h].z[q]=derivatives ? a.get<float>(nc*components[q]) : temp[q];
             }
         }
         return a.size;
     }
     void execute(const Potential& p, Frame f, cudaStream_t s, cublasHandle_t h) {
         const int n=g.n,c=g.c;
-        const bool derivatives=f.forces || f.scaling;
         if(f.energy) check(cudaMemsetAsync(f.energy,0,sizeof(double),s));
         if(f.forces) check(cudaMemsetAsync(f.forces,0,3*n*sizeof(float),s));
         if(f.scaling) check(cudaMemsetAsync(virial,0,9*sizeof(double),s));
         check(cudaMemsetAsync(g.ip,0,(n+1)*sizeof(int),s));
         check(cudaMemsetAsync(g.jp,0,(n+1)*sizeof(int),s));
-        histogram<<<blocks(g.e),B,0,s>>>(g,f);
+        if(packed) histogram<true><<<blocks(g.e),B,0,s>>>(g,f,p.layers[0].radial);
+        else histogram<false><<<blocks(g.e),B,0,s>>>(g,f,p.layers[0].radial);
         for (int* counts : {g.ip,g.jp}) {
             check(cub::DeviceScan::ExclusiveSum(scan,scan_size,counts,counts,n+1,s));
         }
@@ -218,6 +262,7 @@ struct Launch {
         auto pass = [&](int l, bool back) {
             const Layer& b=p.layers[l];
             Radial radial=b.radial;
+            if(packed && !prepacked) radial.table=reinterpret_cast<float*>(tables[l]);
             if(networks) {
                 exact_compute(g,radial,networks[l],radial_scratch,h,s);
                 radial.table=radial_scratch;
@@ -226,6 +271,11 @@ struct Launch {
             }
             const int kind=l==0 ? 0 : l==p.count-1 ? 2 : 1;
             Tape& a=tape[l];
+            // The activation VJP owns one complete atom/channel, so it can
+            // overwrite z. After projection, those slots are free for dx.
+            const size_t nc=size_t(n)*c;
+            float* end_dx[3]={paths+3*nc,paths+4*nc,paths+7*nc};
+            float** dx=kind==2 ? end_dx : a.z;
             float* y[3]={paths,nullptr,nullptr};
             for(int q=1;q<3 && kind!=2;q++)
                 y[q]=y[q-1]+size_t(n)*components[q-1]*b.projection[q-1].forward.k;
@@ -244,23 +294,23 @@ struct Launch {
                              nullptr,state[q]);
                 } else {
                     activate(s,n,c,d,a.z[q],nullptr,b.gate_weight[q],b.gate_bias[q],
-                             state[q],temp[q]);
-                    linear(h,s,map.reverse,n*d,temp[q],y[q],false);
+                             state[q],a.z[q]);
+                    linear(h,s,map.reverse,n*d,a.z[q],y[q],false);
                 }
             }
             if(back) {
-                message_backward(g,radial,kind,a.x,y,temp,s);
+                message_backward(g,radial,kind,a.x,y,dx,s);
                 // The residual carries the previous adjoint, except for ranks
                 // absent at the readout. The embedding has no spatial gradient.
                 if(kind) for(int q=0;q<3;q++)
-                    linear(h,s,b.channel[q].reverse,n*components[q],temp[q],state[q],kind!=2 || !q);
+                    linear(h,s,b.channel[q].reverse,n*components[q],dx[q],state[q],kind!=2 || !q);
             }
         };
         for(int l=0;l<p.count;l++) pass(l,false);
-        linear(h,s,p.readout.forward,n,state[0],temp[0],false);
-        readout<<<blocks(n*32),B,0,s>>>(p,f,n,temp[0],derivatives);
+        linear(h,s,p.readout.forward,n,state[0],paths,false);
+        readout<<<blocks(n*32),B,0,s>>>(p,f,n,paths,derivatives);
         if(derivatives) {
-            linear(h,s,p.readout.reverse,n,temp[0],state[0],false);
+            linear(h,s,p.readout.reverse,n,paths,state[0],false);
             for(int l=p.count-1;l>=0;l--) pass(l,true);
             if(f.scaling) {
                 chain<true><<<blocks(g.e),B,0,s>>>(g,f,virial);
@@ -276,9 +326,9 @@ thread_local std::string error;
 } // namespace
 
 extern "C" int hotpp_abi_version() { return 1; }
-extern "C" const char *hotpp_prepare_exact(const Potential* p, const Frame* f, int n, int e,
-                                    cudaStream_t, void **result, size_t *bytes,
-                                    const ExactRadial* networks) {
+static const char *prepare_impl(const Potential* p, const Frame* f, int n, int e,
+                                    cudaStream_t owner, void **result, size_t *bytes,
+                                    const ExactRadial* networks, bool prepacked) {
     try {
         if(n<=0 || e<=0 || p->count<2 || p->width<=0 || size_t(n)*p->width*51>=INT32_MAX ||
            e>=INT32_MAX/3) throw std::invalid_argument("Invalid native CUDA dimensions");
@@ -286,9 +336,22 @@ extern "C" const char *hotpp_prepare_exact(const Potential* p, const Frame* f, i
         Build b;
         Launch run;
         run.networks=networks;
+        run.derivatives=f->forces || f->scaling;
+        if(!networks && shared_cutoff(*p)) run.packed=p;
+        if(prepacked && !run.packed) throw std::invalid_argument("Invalid packed radial layout");
+        run.prepacked=prepacked;
         *bytes=run.layout(nullptr,n,e,p->width,p->count);
         check(cudaMalloc(&engine->workspace,*bytes));
         run.layout(static_cast<char*>(engine->workspace),n,e,p->width,p->count);
+        if(run.packed && !prepacked) {
+            for(int l=0;l<p->count;++l) {
+                const auto& radial=p->layers[l].radial;
+                const int count=(radial.origin+1)*3*p->width;
+                pack_coefficients<<<blocks(count),B,0,owner>>>(radial.table,run.tables[l],count);
+            }
+            check(cudaGetLastError());
+            check(cudaStreamSynchronize(owner));
+        }
         check(cudaStreamCreateWithFlags(&b.stream,cudaStreamNonBlocking));
         if(cublasCreate(&b.handle)!=CUBLAS_STATUS_SUCCESS ||
            cublasSetStream(b.handle,b.stream)!=CUBLAS_STATUS_SUCCESS ||
@@ -304,6 +367,18 @@ extern "C" const char *hotpp_prepare_exact(const Potential* p, const Frame* f, i
         *result=engine.release();
         return nullptr;
     } catch(const std::exception& e) { error=e.what(); return error.c_str(); }
+}
+extern "C" const char *hotpp_prepare_exact(const Potential* p, const Frame* f, int n, int e,
+                                    cudaStream_t owner, void **result, size_t *bytes,
+                                    const ExactRadial* networks) {
+    return prepare_impl(p,f,n,e,owner,result,bytes,networks,false);
+}
+extern "C" int hotpp_accepts_float4(const Potential* p) {
+    return p && p->layers && p->count>=2 && shared_cutoff(*p);
+}
+extern "C" const char *hotpp_prepare_float4(const Potential* p, const Frame* f, int n, int e,
+                                    cudaStream_t stream, void **result, size_t *bytes) {
+    return prepare_impl(p,f,n,e,stream,result,bytes,nullptr,true);
 }
 extern "C" const char *hotpp_prepare(const Potential* p, const Frame* f, int n, int e,
                                     cudaStream_t stream, void **result, size_t *bytes) {

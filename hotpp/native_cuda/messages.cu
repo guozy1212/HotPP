@@ -18,8 +18,28 @@ __device__ __forceinline__ int bound(int index, int count) {
     return min(max(index, 0), count);
 }
 
-template<int C, bool Derivative>
-__device__ __forceinline__ Factors lookup(const Radial& r, float d, int c, int edge) {
+template<int C, bool Derivative, bool Shared>
+__device__ __forceinline__ Factors lookup(const Radial& r, float d, int c, int edge,
+                                         const RadialPoint* points) {
+    if constexpr (Shared) {
+        const RadialPoint point=points[edge];
+        const float scaled=d*r.scale;
+        const int left=min(int(scaled), r.origin-1);
+        const float t=scaled-left;
+        const auto* row=reinterpret_cast<const float4*>(r.table)+size_t(left)*3*C;
+        Factors a = {};
+        #pragma unroll
+        for(int k=0;k<3;k++) {
+            const float4 v=row[k*C+c];
+            const float value=v.x+t*(v.y+t*(v.z+t*v.w));
+            a.f[k]=value*point.value;
+            if constexpr (Derivative) {
+                const float slope=(v.y+t*(2.f*v.z+t*3.f*v.w))*r.scale;
+                a.df[k]=slope*point.value+value*point.slope;
+            }
+        }
+        return a;
+    }
     if (r.scale == 0) {
         Factors a;
         const float* values=r.table+size_t(edge)*3*C+c;
@@ -109,7 +129,7 @@ __device__ __forceinline__ void store_paths(float *dst, const float *acc, int i,
 
 // At low coordination the two half-warps can traverse alternating neighbors.
 // The final half-warp exchange works even when the last tile is incomplete.
-template<Kind K, int C, int Parallel>
+template<Kind K, int C, bool Shared, int Parallel>
 __global__ void forward(Geometry g, Radial r, Input x, Output y) {
     const int tid = blockIdx.x * blockDim.x + threadIdx.x;
     const int i = tid / (C*Parallel);
@@ -120,14 +140,17 @@ __global__ void forward(Geometry g, Radial r, Input x, Output y) {
     constexpr int P = K == Body ? 4 : 1;
     float scalar[S] = {}, vector[3*P] = {}, matrix[9*P] = {};
     const unsigned end = bound(g.ip[i+1], g.e);
-    for (unsigned pos = unsigned(bound(g.ip[i], g.e)) + part; pos < end; pos += Parallel) {
-        const int e = g.io[pos];
+    const unsigned begin = unsigned(bound(g.ip[i], g.e)) + part;
+    int next = begin < end ? g.io[begin] : 0;
+    for (unsigned pos = begin; pos < end; pos += Parallel) {
+        const int e = next;
+        next = g.io[min(pos+Parallel,end-1)];
         if (unsigned(e) >= unsigned(g.e)) continue;
         const int j = g.j[e];
         const float4 geom = g.du[e];
         if (unsigned(j) >= unsigned(g.n) || !(geom.w >= 0.f && geom.w < r.cutoff)) continue;
         const float u[3] = {geom.x, geom.y, geom.z};
-        const Factors f = lookup<C, false>(r, geom.w, c, e);
+        const Factors f = lookup<C, false, Shared>(r, geom.w, c, e, g.points);
         const Features h = read_x<K, C>(x, j, c);
         scalar[0] += h.s*f.f[0];
         float p, q[3];
@@ -304,7 +327,7 @@ __device__ __forceinline__ float4 sum_channels(float4 a, float4 *scratch, int c)
     return a;
 }
 
-template<Kind K, int C, bool Center>
+template<Kind K, int C, bool Shared, bool Center>
 __global__ void backward(Geometry g, Radial r, Input x, Input dy, Output dx) {
     // Each block owns a single CSR row. Double-buffer the warp reductions so
     // the next row entry can be processed without a second barrier per edge.
@@ -329,7 +352,7 @@ __global__ void backward(Geometry g, Radial r, Input x, Input dy, Output dx) {
         }
         if constexpr (Center) xj = read_x<K, C>(x, other, c);
         else gi = read_adj<K, C>(dy, other, c);
-        const Factors f = lookup<C, true>(r, geom.w, c, e);
+        const Factors f = lookup<C, true, Shared>(r, geom.w, c, e, g.points);
         Features local;
         const float4 edge = pullback<K>(xj, gi, f, geom, local);
         if constexpr (K != Start) {
@@ -372,33 +395,33 @@ __global__ void backward(Geometry g, Radial r, Input x, Input dy, Output dx) {
     }
 }
 
-template<Kind K, int C, int Parallel = 1>
+template<Kind K, int C, bool Shared, int Parallel = 1>
 void run_forward(Geometry g, Radial r, Input x, Output y, cudaStream_t stream) {
     const int blocks = (g.n*C*Parallel + 127)/128;
-    forward<K, C, Parallel><<<blocks, 128, 0, stream>>>(g, r, x, y);
+    forward<K, C, Shared, Parallel><<<blocks, 128, 0, stream>>>(g, r, x, y);
 }
 
-template<int C>
+template<int C, bool Shared=false>
 void dispatch(Geometry g, Radial r, int kind, Input x, Input dy, Output out,
               cudaStream_t stream, bool reverse) {
     if (!reverse) {
-        if (kind == Start) run_forward<Start, C>(g, r, x, out, stream);
-        else if (kind == End) run_forward<End, C>(g, r, x, out, stream);
-        else if (C == 64 && g.e < 16*g.n) run_forward<Body, C, 2>(g, r, x, out, stream);
-        else run_forward<Body, C>(g, r, x, out, stream);
+        if (kind == Start) run_forward<Start, C, Shared>(g, r, x, out, stream);
+        else if (kind == End) run_forward<End, C, Shared>(g, r, x, out, stream);
+        else if (C == 64 && g.e < 16*g.n) run_forward<Body, C, Shared, 2>(g, r, x, out, stream);
+        else run_forward<Body, C, Shared>(g, r, x, out, stream);
     } else if (kind == Start) {
-        backward<Start, C, true><<<g.n, C, 0, stream>>>(g, r, x, dy, out);
+        backward<Start, C, Shared, true><<<g.n, C, 0, stream>>>(g, r, x, dy, out);
     } else if (kind == End) {
-        backward<End, C, false><<<g.n, C, 0, stream>>>(g, r, x, dy, out);
+        backward<End, C, Shared, false><<<g.n, C, 0, stream>>>(g, r, x, dy, out);
     } else if (C == 64 && g.e >= 16*g.n) {
         const size_t bytes = sizeof(float)*size_t(g.n)*C;
         if (cudaMemsetAsync(out.s, 0, bytes, stream) != cudaSuccess ||
             cudaMemsetAsync(out.v, 0, 3*bytes, stream) != cudaSuccess ||
             cudaMemsetAsync(out.t, 0, 9*bytes, stream) != cudaSuccess)
             throw std::runtime_error("Cannot initialize CUDA message gradients");
-        backward<Body, C, true><<<g.n, C, 0, stream>>>(g, r, x, dy, out);
+        backward<Body, C, Shared, true><<<g.n, C, 0, stream>>>(g, r, x, dy, out);
     } else {
-        backward<Body, C, false><<<g.n, C, 0, stream>>>(g, r, x, dy, out);
+        backward<Body, C, Shared, false><<<g.n, C, 0, stream>>>(g, r, x, dy, out);
     }
 }
 
@@ -417,7 +440,10 @@ void run(const Geometry& g, const Radial& r, int kind, const float* const* x,
     switch (g.c) {
         case 16: dispatch<16>(g,r,kind,features,grads,result,stream,reverse); break;
         case 32: dispatch<32>(g,r,kind,features,grads,result,stream,reverse); break;
-        case 64: dispatch<64>(g,r,kind,features,grads,result,stream,reverse); break;
+        case 64:
+            if (g.points) dispatch<64,true>(g,r,kind,features,grads,result,stream,reverse);
+            else dispatch<64>(g,r,kind,features,grads,result,stream,reverse);
+            break;
         case 128: dispatch<128>(g,r,kind,features,grads,result,stream,reverse); break;
     }
 }

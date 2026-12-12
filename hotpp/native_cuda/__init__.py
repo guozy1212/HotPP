@@ -52,6 +52,7 @@ class NativeInference:
             self.radial_table = radial_table
             self._weights = Weights(model, self.compensated, radial_table)
             self._lib = library(10*major+minor)
+            self._weights.prepare_layout(self._lib)
             if self._weights.exact is not None and not hasattr(self._lib, "hotpp_prepare_exact"):
                 raise RuntimeError("Rebuild the native library for interpolation-free inference")
             self._stream = torch.cuda.current_stream(self.device)
@@ -74,7 +75,7 @@ class NativeInference:
         return self._outputs
 
     def raw_cuda_graph_exec(self):
-        """Borrowed executable for a fixed PyDyn plan. Retain this runtime."""
+        """Borrowed CUDA graph executable. Retain this runtime throughout use."""
         if not self._finalizer or not self._finalizer.alive:
             raise RuntimeError("Missing native CUDA graph")
         return self._lib.hotpp_executable(self._handle)
@@ -112,6 +113,8 @@ class NativeInference:
                 self._stream.cuda_stream, ct.byref(handle), ct.byref(size))
         if self._weights.exact is not None:
             _check(self._lib.hotpp_prepare_exact(*args, self._weights.exact))
+        elif self._weights.vector_tables:
+            _check(self._lib.hotpp_prepare_float4(*args))
         else:
             _check(self._lib.hotpp_prepare(*args))
         self._finalizer = weakref.finalize(self, _release, self._lib, handle, self.device)

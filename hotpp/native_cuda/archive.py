@@ -130,7 +130,11 @@ class _Writer:
                    and r.origin == math.ceil(r.cutoff*r.scale) and r.origin*3*c <= 4_000_000,
                    "Invalid radial parameters")
             self.put("IIIff", r.origin, r.scale, r.power, r.cutoff, r.start)
-            self.floats(self.array(r.table, (r.origin+1, 4, 3, c)))
+            if weights.vector_tables:
+                table = self.array(r.table, (r.origin+1, 3, c, 4)).transpose(0, 3, 1, 2)
+            else:
+                table = self.array(r.table, (r.origin+1, 4, 3, c))
+            self.floats(table)
             for rank in range(1 if kind == 0 else 3):
                 self.pair(layer.channel[rank], c, c)
             for rank in range(1 if kind == 2 else 3):

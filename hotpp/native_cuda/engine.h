@@ -28,6 +28,11 @@ struct Frame {
 
 extern "C" {
 int hotpp_abi_version();
+// Optional. Query with ordinary metadata, then supply all radial tables
+// as contiguous [interval,rank,channel,4] arrays to hotpp_prepare_float4.
+int hotpp_accepts_float4(const Potential*);
+const char *hotpp_prepare_float4(const Potential*, const Frame*, int n, int capacity,
+                                cudaStream_t, void **instance, size_t *bytes);
 const char *hotpp_prepare(const Potential*, const Frame*, int n, int capacity,
                           cudaStream_t, void **instance, size_t *bytes);
 const char *hotpp_replay(void *instance, cudaStream_t);

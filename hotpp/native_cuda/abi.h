@@ -3,10 +3,14 @@
 #include <cublas_v2.h>
 
 // Host-side descriptors, with device pointers. Every operation enqueues on stream.
+struct alignas(8) RadialPoint {
+    float value, slope;
+};
 struct Geometry {
     int n, e, c;
     int *i, *j, *ip, *io, *jp, *jo;
     float4 *du, *grad;
+    RadialPoint *points;
 };
 struct Radial {
     const float *table;

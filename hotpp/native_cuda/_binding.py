@@ -92,6 +92,11 @@ def bind(path):
     if hasattr(lib, "hotpp_prepare_exact"):
         lib.hotpp_prepare_exact.argtypes = [*lib.hotpp_prepare.argtypes, P]
         lib.hotpp_prepare_exact.restype = ct.c_char_p
+    if hasattr(lib, "hotpp_prepare_float4"):
+        lib.hotpp_accepts_float4.argtypes = [ct.POINTER(Potential)]
+        lib.hotpp_accepts_float4.restype = I
+        lib.hotpp_prepare_float4.argtypes = lib.hotpp_prepare.argtypes
+        lib.hotpp_prepare_float4.restype = ct.c_char_p
     lib.hotpp_executable.argtypes = [P]
     lib.hotpp_executable.restype = P
     lib.hotpp_prepare.restype = lib.hotpp_replay.restype = ct.c_char_p
@@ -106,6 +111,7 @@ class Weights(torch.nn.Module):
     def __init__(self, model, compensated, radial_table="inline"):
         super().__init__()
         self.storage = []
+        self.vector_tables = False
         self.compensated = compensated
         self.packed = 0
         # Match the FP32 deployment copy, including floating metadata buffers
@@ -180,6 +186,22 @@ class Weights(torch.nn.Module):
             c, depth, nz, float(main.mean), float(main.std), self.keep(embedding),
             self.keep(ground, (nz,)), self.layers, self.pair(head.layer1.linear, c, c, False),
             self.keep(last.weight, (1,c)), float(last.bias.item()) if last.bias is not None else 0.)
+
+    @torch.no_grad()
+    def prepare_layout(self, lib):
+        """Pack once before any plans borrow these addresses."""
+        if (self.vector_tables or self.exact is not None or
+                not hasattr(lib, "hotpp_prepare_float4") or
+                not lib.hotpp_accepts_float4(ct.byref(self.potential))):
+            return
+        slots = {t.data_ptr(): i for i, t in enumerate(self.storage)}
+        for layer in self.layers:
+            index = slots[layer.radial.table]
+            packed = self.storage[index].permute(0, 2, 3, 1).contiguous()
+            setattr(self, "packed_" + str(index), packed)
+            self.storage[index] = packed
+            layer.radial.table = packed.data_ptr()
+        self.vector_tables = True
 
     def keep(self, t, shape=None):
         if shape is not None and t.shape != shape:
