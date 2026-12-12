@@ -455,18 +455,18 @@ class PreparedInference:
         radial_table=False,
         compensated=False,
     ):
-        if backend not in ("fast", "fused", "flash"):
-            raise ValueError("backend must be 'fast', 'fused' or 'flash'")
+        if backend not in ("fast", "fused", "flash", "native_cuda"):
+            raise ValueError("backend must be 'fast', 'fused', 'flash' or 'native_cuda'")
         self.backend = backend
         self._use_fused = backend in ("fused", "flash")
-        if compensated and not self._use_fused:
-            raise ValueError("Compensated projections require backend='fused' or 'flash'")
+        if compensated and backend == "fast":
+            raise ValueError("Compensated projections require 'fused', 'flash' or 'native_cuda'")
         static_input_keys = tuple(static_input_keys)
         if radial_table not in (True, False, "inline"):
             raise ValueError("Expected radial_table=True, False or 'inline'")
-        if radial_table and (not self._use_fused or fuse_radial):
-            raise ValueError("radial_table requires backend='fused' or 'flash' without fuse_radial")
-        if self._use_fused and {"idx_i", "idx_j", "offset"}.intersection(static_input_keys):
+        if radial_table and (backend == "fast" or fuse_radial):
+            raise ValueError("radial_table requires a fused or native backend without fuse_radial")
+        if backend != "fast" and {"idx_i", "idx_j", "offset"}.intersection(static_input_keys):
             raise ValueError("fused inference refreshes all edge inputs on every call")
         if capacity_multiple < 1 or capacity_factor < 1:
             raise ValueError(
@@ -493,6 +493,21 @@ class PreparedInference:
             raise ValueError(
                 "Staged virial/stress inference requires scaling to be static"
             )
+        if backend == "native_cuda":
+            if fuse_radial or radial_table not in (False, "inline"):
+                raise ValueError("native_cuda requires radial_table=False or 'inline' without fuse_radial")
+            from .native_cuda import NativeInference
+            self.native = NativeInference(
+                reference, properties=self.properties, compensated=compensated, radial_table=radial_table,
+                capacity_multiple=self.capacity_multiple, capacity_factor=self.capacity_factor,
+            )
+            self.model = self.native._weights
+            self.model_device, self.model_dtype = self.native.device, torch.float32
+            self._lr_source = self.graph = self.key = None
+            self.fused_layers = ()
+            self.radial_table, self.compensated = radial_table, self.native.compensated
+            self.capacity = self.captures = 0
+            return
         source = _make_inference_variant(reference)
         main = source.models["main"] if hasattr(source, "models") else source
         self._lr_main = main
@@ -531,6 +546,15 @@ class PreparedInference:
         self.key = None
         self.captures = 0
         self.capacity = 0
+
+    def fresh_native(self):
+        """Give a resident consumer its own graph and immutable execution layout."""
+        if self.backend != "native_cuda":
+            raise ValueError("fresh_native is only available with native_cuda")
+        clone = copy.copy(self)
+        clone.native = self.native.fresh()
+        clone.capacity = clone.captures = 0
+        return clone
 
     def predict_atoms(self, atoms):
         """Evaluate one ASE Atoms object and return independent device tensors.
@@ -572,6 +596,13 @@ class PreparedInference:
         return normalized
 
     def __call__(self, batch):
+        if self.backend == "native_cuda":
+            if self.native.captures == 0:
+                self.native.capacity_factor = self.capacity_factor
+                self.native.capacity_multiple = self.capacity_multiple
+            outputs = self.native(batch)
+            self.capacity, self.captures = self.native.capacity, self.native.captures
+            return outputs
         if batch["n_atoms"].numel() != 1 or batch["coordinate"].shape[0] == 0:
             raise ValueError("PreparedInference expects one nonempty structure per call")
         edge_count = batch["idx_i"].numel()

@@ -13,6 +13,7 @@ setup(
     author_email="141120108@smail.nju.edu.cn",
     url="https://git.nju.edu.cn/bigd4/tpn",
     packages=find_packages(),
+    package_data={"hotpp.native_cuda": ["*.cu", "*.cuh", "*.h", "*.cpp", "CMakeLists.txt"]},
     python_requires=">=3.8",
     install_requires=[
         "numpy",     

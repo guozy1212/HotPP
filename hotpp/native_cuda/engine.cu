@@ -1,0 +1,319 @@
+// Fixed-capacity CUDA graph for a frozen short-range potential.
+// Python prepares descriptors once. Replay needs no autograd or graph tracing.
+// These device-side bounds checks protect the index and neighbor buffers.
+// Keep them active in release builds too.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "engine.h"
+#include "exact_radial.cuh"
+#include <cub/device/device_scan.cuh>
+#include <algorithm>
+#include <cassert>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+void check(cudaError_t code) {
+    if (code != cudaSuccess) throw std::runtime_error(cudaGetErrorString(code));
+}
+constexpr int B = 256;
+int blocks(int count) { return (count-1)/B+1; }
+__device__ float3 transform(float3 a, const float* s) {
+    if (!s) return a;
+    return make_float3(a.x*s[0]+a.y*s[3]+a.z*s[6],
+                       a.x*s[1]+a.y*s[4]+a.z*s[7],
+                       a.x*s[2]+a.y*s[5]+a.z*s[8]);
+}
+__device__ float3 load3(const float* p, int i) {
+    return reinterpret_cast<const float3*>(p)[i];
+}
+__global__ void histogram(Geometry g, Frame f) {
+    const int e = blockIdx.x*blockDim.x + threadIdx.x;
+    if (e >= g.e) return;
+    const int64_t src = f.src[e];
+    // Padding is not a neighbor: remove it from both traversals, even at
+    // high spare capacity. No old pair or old coordinate is read on replay.
+    if (src == INT64_MIN) { g.i[e] = -1; return; }
+    const int64_t dst = f.dst[e];
+    assert(src >= 0 && src < g.n && dst >= 0 && dst < g.n);
+    const int i = g.i[e] = src, j = g.j[e] = dst;
+    reinterpret_cast<int2*>(g.grad)[e] =
+        make_int2(atomicAdd(g.ip+i,1), atomicAdd(g.jp+j,1));
+    const float3 a=transform(load3(f.positions,i),f.scaling);
+    const float3 b=transform(load3(f.positions,j),f.scaling);
+    const float3 t=transform(load3(f.offsets,e),f.scaling);
+    const float x=b.x+t.x-a.x, y=b.y+t.y-a.y, z=b.z+t.z-a.z;
+    const float r=sqrtf(x*x+y*y+z*z);
+    assert(r>0.f && isfinite(r));
+    g.du[e]=make_float4(x/r,y/r,z/r,r);
+}
+__global__ void reorder(Geometry g) {
+    const int e=blockIdx.x*blockDim.x+threadIdx.x;
+    if (e >= g.e || g.i[e] < 0) return;
+    const int2 slot = reinterpret_cast<int2*>(g.grad)[e];
+    g.io[g.ip[g.i[e]]+slot.x]=e;
+    g.jo[g.jp[g.j[e]]+slot.y]=e;
+}
+__global__ void embed(int n, int c, int nz, const int64_t* z, const float* table, float* state) {
+    const int t=blockIdx.x*blockDim.x+threadIdx.x;
+    if(t >= n*c) return;
+    const int64_t atom=z[t/c];
+    assert(atom>=0 && atom<nz);
+    float v=table[atom*c+t%c];
+    assert(isfinite(v));
+    state[t]=v;
+}
+__device__ float warp_sum(float v) {
+    #pragma unroll
+    for(int d=16;d;d>>=1) v+=__shfl_down_sync(0xffffffff,v,d);
+    return v;
+}
+// Finish the scalar MLP and seed its derivative in the same pass.
+__global__ void readout(Potential p, Frame f, int n, float* z, bool backward) {
+    const int i=(blockIdx.x*blockDim.x+threadIdx.x)/32;
+    if (i >= n) return;
+    const int lane=threadIdx.x%32;
+    float sum=0.f;
+    for (int j=lane;j<p.width;j+=32) {
+        const int idx=i*p.width+j;
+        const float x=z[idx], a=1.f/(1.f+expf(-x)), w=p.last[j];
+        sum+=w*(x*a);
+        if (backward) z[idx]=p.stddev*w*a*(1.f+x*(1.f-a));
+    }
+    sum=warp_sum(sum);
+    if (lane==0 && f.energy) {
+        float site=__fadd_rn(__fmul_rn(sum+p.bias,p.stddev),p.mean);
+        atomicAdd(f.energy,double(site+p.ground[f.species[i]]));
+    }
+}
+template<bool strain>
+__global__ void chain(Geometry g, Frame f, double* virial) {
+    const int e=blockIdx.x*blockDim.x+threadIdx.x;
+    if (e >= g.e || g.i[e]<0) return;
+    const int i=g.i[e],j=g.j[e];
+    float4 u=g.du[e], a=g.grad[e];
+    const float dot=u.x*a.x+u.y*a.y+u.z*a.z;
+    float dr[3] = {(a.x-dot*u.x)/u.w+a.w*u.x,
+                   (a.y-dot*u.y)/u.w+a.w*u.y,
+                   (a.z-dot*u.z)/u.w+a.w*u.z};
+    if (strain) {
+        #pragma unroll
+        for (int q=0;q<3;q++) {
+            const float r=f.positions[3*j+q]+f.offsets[3*e+q]-f.positions[3*i+q];
+            #pragma unroll
+            for (int k=0;k<3;k++) atomicAdd(virial+q*3+k,-double(r)*dr[k]);
+        }
+    }
+    if(f.forces && i!=j) {
+        #pragma unroll
+        for (int q=0;q<3;q++) {
+            // Like AtomicModule, differentiate with respect to the strained
+            // Cartesian coordinates. Only the virial uses the initial frame.
+            const float val=dr[q];
+            atomicAdd(f.forces+3*i+q,val);
+            atomicAdd(f.forces+3*j+q,-val);
+        }
+    }
+}
+__global__ void finish(Frame f,const double* v) {
+    const int k=threadIdx.x;
+    if(f.virial) f.virial[k]=float(v[k]);
+    if(f.stress) f.stress[k]=-float(v[k])/f.volume[0];
+}
+
+struct Engine {
+    void *workspace=nullptr;
+    cudaGraphExec_t executable=nullptr;
+    ~Engine() {
+        if (executable) cudaGraphExecDestroy(executable);
+        if (workspace) cudaFree(workspace);
+    }
+};
+struct Build {
+    cudaStream_t stream=nullptr;
+    cudaGraph_t graph=nullptr;
+    cublasHandle_t handle=nullptr;
+    bool capturing=false;
+    ~Build() {
+        if(capturing) cudaStreamEndCapture(stream,&graph);
+        if(graph) cudaGraphDestroy(graph);
+        if(handle) cublasDestroy(handle);
+        if(stream) cudaStreamDestroy(stream);
+    }
+};
+
+// Workspace is laid out twice, once for sizing and once for binding.
+// No edge-by-channel or per-path tape is saved. One projection buffer
+// serves all layers, including their VJPs.
+struct Arena {
+    char *base;
+    size_t size=0;
+    template<class T> T* get(size_t count) {
+        const size_t start=size;
+        size+=(count*sizeof(T)+255)&~size_t(255);
+        return base ? reinterpret_cast<T*>(base+start) : nullptr;
+    }
+};
+constexpr int components[]={1,3,9};
+struct Tape {float *x[3]{}, *z[3]{};};
+struct Launch {
+    Geometry g;
+    const ExactRadial *networks=nullptr;
+    float *radial_scratch=nullptr;
+    std::vector<Tape> tape;
+    float *state[3], *temp[3], *paths;
+    void *scan, *blas;
+    double* virial;
+    size_t scan_size=0;
+    static constexpr size_t blas_size=4*1024*1024;
+    size_t layout(char* ptr, int n, int e, int c, int depth) {
+        Arena a{ptr};
+        g={n,e,c,a.get<int>(e),a.get<int>(e),a.get<int>(n+1),a.get<int>(e),
+           a.get<int>(n+1),a.get<int>(e),a.get<float4>(e),a.get<float4>(e)};
+        if(!ptr) check(cub::DeviceScan::ExclusiveSum(nullptr,scan_size,g.ip,g.ip,n+1));
+        scan=a.get<char>(scan_size);
+        blas=a.get<char>(blas_size);
+        virial=a.get<double>(9);
+        const size_t nc=size_t(n)*c;
+        paths=a.get<float>(nc*51);
+        if(networks) {
+            size_t bytes=0;
+            for(int l=0;l<depth;l++)
+                bytes=std::max(bytes,exact_workspace(networks[l],e,c));
+            radial_scratch=reinterpret_cast<float*>(a.get<char>(bytes));
+        }
+        for(int q=0;q<3;q++) {
+            state[q]=a.get<float>(nc*components[q]);
+            temp[q]=a.get<float>(nc*components[q]);
+        }
+        tape.resize(depth);
+        for(int h=0;h<depth;h++) {
+            for(int q=0;q<3;q++) {
+                if (h>0 || q==0) tape[h].x[q]=a.get<float>(nc*components[q]);
+                if (h+1<depth || q==0) tape[h].z[q]=a.get<float>(nc*components[q]);
+            }
+        }
+        return a.size;
+    }
+    void execute(const Potential& p, Frame f, cudaStream_t s, cublasHandle_t h) {
+        const int n=g.n,c=g.c;
+        const bool derivatives=f.forces || f.scaling;
+        if(f.energy) check(cudaMemsetAsync(f.energy,0,sizeof(double),s));
+        if(f.forces) check(cudaMemsetAsync(f.forces,0,3*n*sizeof(float),s));
+        if(f.scaling) check(cudaMemsetAsync(virial,0,9*sizeof(double),s));
+        check(cudaMemsetAsync(g.ip,0,(n+1)*sizeof(int),s));
+        check(cudaMemsetAsync(g.jp,0,(n+1)*sizeof(int),s));
+        histogram<<<blocks(g.e),B,0,s>>>(g,f);
+        for (int* counts : {g.ip,g.jp}) {
+            check(cub::DeviceScan::ExclusiveSum(scan,scan_size,counts,counts,n+1,s));
+        }
+        reorder<<<blocks(g.e),B,0,s>>>(g);
+        embed<<<blocks(n*c),B,0,s>>>(n,c,p.elements,f.species,p.embedding,state[0]);
+
+        // Rank arrays are [atom, component, path, channel]. Only body blocks
+        // use all 51 slots. Packed outputs die after the following projection.
+        auto pass = [&](int l, bool back) {
+            const Layer& b=p.layers[l];
+            Radial radial=b.radial;
+            if(networks) {
+                exact_compute(g,radial,networks[l],radial_scratch,h,s);
+                radial.table=radial_scratch;
+                radial.origin=g.e;
+                radial.scale=0;
+            }
+            const int kind=l==0 ? 0 : l==p.count-1 ? 2 : 1;
+            Tape& a=tape[l];
+            float* y[3]={paths,nullptr,nullptr};
+            for(int q=1;q<3 && kind!=2;q++)
+                y[q]=y[q-1]+size_t(n)*components[q-1]*b.projection[q-1].forward.k;
+            if(!back) {
+                for(int q=0;q<(kind==0 ? 1 : 3);q++)
+                    linear(h,s,b.channel[q].forward,n*components[q],state[q],a.x[q],false);
+                message_forward(g,radial,kind,a.x,y,s);
+            }
+            for(int q=0;q<(kind==2 ? 1 : 3);q++) {
+                const Pair& map=b.projection[q];
+                const int d=components[q];
+                if(!back) {
+                    linear(h,s,map.forward,n*d,y[q],a.z[q],false);
+                    const float* prev=(kind || !q) ? state[q] : nullptr;
+                    activate(s,n,c,d,a.z[q],prev,b.gate_weight[q],b.gate_bias[q],
+                             nullptr,state[q]);
+                } else {
+                    activate(s,n,c,d,a.z[q],nullptr,b.gate_weight[q],b.gate_bias[q],
+                             state[q],temp[q]);
+                    linear(h,s,map.reverse,n*d,temp[q],y[q],false);
+                }
+            }
+            if(back) {
+                message_backward(g,radial,kind,a.x,y,temp,s);
+                // The residual carries the previous adjoint, except for ranks
+                // absent at the readout. The embedding has no spatial gradient.
+                if(kind) for(int q=0;q<3;q++)
+                    linear(h,s,b.channel[q].reverse,n*components[q],temp[q],state[q],kind!=2 || !q);
+            }
+        };
+        for(int l=0;l<p.count;l++) pass(l,false);
+        linear(h,s,p.readout.forward,n,state[0],temp[0],false);
+        readout<<<blocks(n*32),B,0,s>>>(p,f,n,temp[0],derivatives);
+        if(derivatives) {
+            linear(h,s,p.readout.reverse,n,temp[0],state[0],false);
+            for(int l=p.count-1;l>=0;l--) pass(l,true);
+            if(f.scaling) {
+                chain<true><<<blocks(g.e),B,0,s>>>(g,f,virial);
+                finish<<<1,9,0,s>>>(f,virial);
+            } else {
+                chain<false><<<blocks(g.e),B,0,s>>>(g,f,nullptr);
+            }
+        }
+        check(cudaGetLastError());
+    }
+};
+thread_local std::string error;
+} // namespace
+
+extern "C" int hotpp_abi_version() { return 1; }
+extern "C" const char *hotpp_prepare_exact(const Potential* p, const Frame* f, int n, int e,
+                                    cudaStream_t, void **result, size_t *bytes,
+                                    const ExactRadial* networks) {
+    try {
+        if(n<=0 || e<=0 || p->count<2 || p->width<=0 || size_t(n)*p->width*51>=INT32_MAX ||
+           e>=INT32_MAX/3) throw std::invalid_argument("Invalid native CUDA dimensions");
+        auto engine=std::make_unique<Engine>();
+        Build b;
+        Launch run;
+        run.networks=networks;
+        *bytes=run.layout(nullptr,n,e,p->width,p->count);
+        check(cudaMalloc(&engine->workspace,*bytes));
+        run.layout(static_cast<char*>(engine->workspace),n,e,p->width,p->count);
+        check(cudaStreamCreateWithFlags(&b.stream,cudaStreamNonBlocking));
+        if(cublasCreate(&b.handle)!=CUBLAS_STATUS_SUCCESS ||
+           cublasSetStream(b.handle,b.stream)!=CUBLAS_STATUS_SUCCESS ||
+           cublasSetWorkspace(b.handle,run.blas,run.blas_size)!=CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("Cannot initialize cuBLAS");
+        check(cudaStreamBeginCapture(b.stream,cudaStreamCaptureModeThreadLocal));
+        b.capturing=true;
+        run.execute(*p,*f,b.stream,b.handle);
+        auto end_result=cudaStreamEndCapture(b.stream,&b.graph);
+        b.capturing=false;
+        check(end_result);
+        check(cudaGraphInstantiate(&engine->executable,b.graph,0));
+        *result=engine.release();
+        return nullptr;
+    } catch(const std::exception& e) { error=e.what(); return error.c_str(); }
+}
+extern "C" const char *hotpp_prepare(const Potential* p, const Frame* f, int n, int e,
+                                    cudaStream_t stream, void **result, size_t *bytes) {
+    return hotpp_prepare_exact(p,f,n,e,stream,result,bytes,nullptr);
+}
+extern "C" const char *hotpp_replay(void *instance, cudaStream_t stream) {
+    auto status=cudaGraphLaunch(static_cast<Engine*>(instance)->executable,stream);
+    return status==cudaSuccess ? nullptr : cudaGetErrorString(status);
+}
+extern "C" void hotpp_destroy(void *instance) { delete static_cast<Engine*>(instance); }
+extern "C" cudaGraphExec_t hotpp_executable(void *instance) {
+    return static_cast<Engine*>(instance)->executable;
+}

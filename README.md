@@ -14,6 +14,7 @@
 * An overview of code documentation and tutorials for getting started with `HotPP` can be found [here](https://hotpp.readthedocs.io/en/latest/) folder.
 * Optional inference acceleration, tensor readouts, benchmarks, and merge review: [开发报告](docs/INFERENCE_DEVELOPMENT_REPORT_CN.md).
 * [HotPP Flash](docs/FUSED_INFERENCE_CN.md) accelerates frozen MiaoNet inference on CUDA. `backend="flash"` and `backend="fused"` use the same kernels and defaults.
+* [Native CUDA engine](docs/NATIVE_CUDA_CN.md) adds an optional `backend="native_cuda"` with analytic forces, virials and standalone C++ deployment.
 * Ewald/PME long-range interactions and compatibility with fast inference: [长程合并说明](docs/LONG_RANGE_MERGE_CN.md).
 * One-layer DPA4C-style readout with accelerated Ewald/PME inference: [长程推理加速](docs/LONG_RANGE_ACCELERATION_CN.md).
 * Dynamic-batch training and PME derivative compilation: [训练加速](docs/TRAINING_ACCELERATION_CN.md).

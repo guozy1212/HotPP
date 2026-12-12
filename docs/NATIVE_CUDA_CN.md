@@ -1,0 +1,102 @@
+# HotPP 原生 CUDA 推理引擎
+
+该后端用于已有普通 MiaoNet 的短程推理，一张图处理一个结构。训练接口及权重格式保持原样。选择后端时以实际工作负载的测量为准，原生实现仍在优化。
+
+## Python 调用
+
+```python
+import torch
+from hotpp.inference import PreparedInference
+
+torch.set_float32_matmul_precision("highest")
+# 仅对可信训练产物加载完整 Python 对象
+model = torch.load("best.pt", map_location="cuda", weights_only=False)
+model = model.float().eval().requires_grad_(False)
+engine = PreparedInference(model, backend="native_cuda",
+                           properties=("energy", "forces", "virial"),
+                           radial_table="inline")
+result = engine(batch)
+energy = result["energy_p"].detach().clone()
+forces = result["forces_p"].detach().clone()
+virial = result["virial_p"].detach().clone()
+print(engine.backend, engine.captures, engine.capacity, engine.native.workspace_bytes)
+```
+
+在循环外构造实例。同一实例每次调用都会更新坐标、种类、边和周期偏移。直接调用返回借用的 GPU 张量，下一次调用可能覆盖其内容。单点也可以用 `engine.predict_atoms(atoms)`，由 ASE 在 CPU 上构建邻居，返回独立的 GPU 张量。需要应力时加上 `"stress"`。训练生成的完整模型可以直接使用，Lightning checkpoint 需先恢复成模型对象，TorchScript 导出物不能直接用作构造参数。
+
+| 选择 | 执行机制 |
+|---|---|
+| 直接调用原始模型 | PyTorch eager，可将独立副本转成 FP64 作对照 |
+| `backend="fast"` | 原有优化版，仍是默认入口 |
+| `backend="flash"` 或 `"fused"` | 同一套 Triton 融合内核。完整测速配置还需显式设置 `radial_table="inline", compensated=True` |
+| `backend="native_cuda"` | 专用 CUDA C++ 图，原生求导，默认严格 FP32 矩阵乘法，能量用 FP64 累加 |
+
+`compile_model` 和 `flatten` 是旧后端的 PyTorch 调度选项。原生引擎直接创建 CUDA Graph，热路径不经过 `torch.compile`、PyTorch 自动微分或 Triton 消息内核。通过 `PreparedInference` 调用时，`radial_table=False` 为默认值，逐层计算原始径向网络及一阶导数，使用额外的逐边暂存空间。显式设为 `"inline"` 启用经过建表校验的三次插值近似。换势后应先用多帧数据核验。兼容性检查失败会报告具体错误，不会无提示切换到其他后端。可以用同一份模型另建一个 Flash、fast 或 eager 参考实例。
+
+## 支持范围
+
+- Linux 或 WSL，单 NVIDIA GPU。输入模型是冻结的 FP32 MiaoNet，可附加 GroundEnergy。训练时保存的 FP64 cutoff 元数据可读。
+- 原子类型嵌入、`node_j`、无边更新、全程等宽 16、32、64、128 通道、0→0/1/2 的首层、零个或多个完整 0/1/2 中间层以及 0/1/2→0 的末层。支持 TensorSilu、Bessel 加平滑 MLP、无偏置且与元素无关的径向混合、标量能量 MLP 读出。
+- 能量、保守力、virial 和 stress。能量单独请求时跳过反向传播。纯能量和力请求不启动晶胞梯度归约。仅一阶导数。当前版本不处理自旋、长程电荷、张量不变量读出或训练损失。
+- `compensated=True` 是独立的可选数值近似。支持的矩阵拆成两个半精度数，三次乘积用 FP32 累加；两个方向的权重重构检查不通过时使用普通 FP32 投影。实际打包情况记录在权重对象中，打包数不代表执行次数。归约顺序也可能影响末位。
+
+## 输入、邻居与生命周期
+
+调用者提供一帧的完整有向物理边。所有张量位于当前 GPU，整数可用 int32 或 int64，几何可用 FP32 或 FP64，模型执行前转成 FP32。索引从零开始。长度单位 Å，能量单位 eV。
+
+| 字段 | 形状 | 含义 |
+|---|---|---|
+| `atomic_number` | N | 原子序数，必须在模型支持范围内 |
+| `coordinate` | N×3 | 笛卡尔坐标 |
+| `idx_i`, `idx_j` | E | 中心和邻居原子，二者均须有效 |
+| `offset` | E×3 | 周期镜像笛卡尔偏移。同一原子对可有多个镜像。排除零距离 |
+| `scaling` | 1×3×3 | 应变求导用线性变换，常用单位矩阵 |
+| `volume` | 1 | 请求 stress 时的正体积，单位 Å³ |
+| `batch`, `n_atoms` | N, 1 | 沿用单结构接口，batch 全零 |
+
+PyDyn 持有邻居表、候选列表和更新规则，按当前 FP64 几何和物理 cutoff 过滤有向边。原生引擎不搜索邻居。每次重放先从当前边生成双向 CSR，随后在各层共享。容量内缩短的尾部不参与原生直接调用的消息遍历。独立推理超容量时重建图。PyDyn 的固定容量执行计划另有严格的写前边界检查，超容量按其失效与恢复规则处理。
+
+每个并发执行流使用独立实例。模型权重和拓扑容量变化时重新准备相应资源。PyDyn 的常驻私有图和普通求力图分开持有，观察器的单独调用不会替换正在使用的可执行图。检查点保存物理状态和模型标识，恢复后重新准备执行资源。
+
+## 计算与导数
+
+对每条边，令 `r=x[j]+offset-x[i]`、`d=|r|`、`u=r/d`。按中心累加标量、向量和矩阵路径，复用 `v·u`、`q=T u` 和 `u·q`。二阶张量保留全部九个独立分量。冻结的通道投影、归一化和自相互作用在准备时合成。反向使用每条路径的转置算子；`q=T u` 的方向导数使用 `Tᵀ`。对标量激活求 SiLU 导数，对高阶激活的门函数 `a=sigmoid(w‖x‖²+b)`，输入梯度为 `a g+2w a(1-a)(g·x)x`。
+
+每层直接累加距离和方向的导数。各层结束后仅做一次坐标变换
+
+```text
+g_r = u g_d + (g_u − u (u·g_u))/d
+F_i += g_r
+F_j -= g_r
+virial -= r_initial ⊗ g_r
+stress = −virial / volume
+```
+
+virial 的两个索引按行向量晶胞右乘应变矩阵的约定排列。非单位变换下返回变换后笛卡尔力。周期自镜像的净坐标力为零，其晶胞导数仍须保留。力单位 eV/Å，virial 为 eV，stress 为 eV/Å³。
+
+每层保留通道映射结果和激活前张量供反向使用。正向路径输出和反向投影共用一份工作区，残差特征缓冲转用为残差梯度缓冲。避免保存逐边逐通道的高阶张量。原生工作区由 CUDA 分配，独立于 Torch 显存统计。
+
+关闭插值时，原生 CUDA 核同时计算 Bessel 基的值和导数。每层 MLP 将原函数值和切向导数按行拼接，一次乘法同时传递两者，偏置只加到原函数值，激活后导数按链式法则更新。截断函数及其导数在最后一次映射前应用。正向和反向分别重算该层的值与斜率，复用同一段逐边工作区。第一版独立文件导出仅包含内联径向表，关闭插值时请保留 Python 模型。
+
+## 构建和独立部署
+
+Python 路径按需调用 nvcc，将只含程序的共享库放到 `$XDG_CACHE_HOME/hotpp/native_cuda` 或用户缓存目录。预编译示例以 RTX 4090 为例，其他显卡应指定对应 SM。
+
+```bash
+cmake -S hotpp/native_cuda -B build/native -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=89 -DHOTPP_OFFLINE=ON
+cmake --build build/native --parallel 3
+export HOTPP_NATIVE_LIBRARY="$PWD/build/native/libhotpp_native.so"
+```
+
+离线加载功能可选，需要 OpenSSL 的 libcrypto。用 `hotpp.native_cuda.archive.export_model(model, path)` 离线保存新文件并记录返回的 SHA-256。文件包含处理后的模型参数，按原始权重的保密等级管理。C++ 调用方使用 `offline.h` 中的 `hotpp::offline::Model(path, expected_sha256)`，创建持有固定设备指针的 `Frame`，再用 `model.prepare(frame, n, capacity, stream)` 生成计划。每步更新输入缓冲，调用 `plan.replay(stream)`。保留所有缓冲区及其所有者直到流上工作完成。外部可信校验和用于验证来源，内部摘要只检验完整性。
+
+## 回归与比较
+
+```bash
+HOTPP_TEST_CUDA=1 python -m pytest -q unittests/test_native_cuda.py
+python tools/benchmark_native.py --model /data/best.pt --structure /data/POSCAR \
+  --output /data/benchmarks/run.json --windows 6 --profile
+```
+
+使用可信的原始模型和仓库外的输出路径。比较同一帧的完整能量及力，预热后交替执行。用每轮的耗时比值取中位数，分别记录初始化、图捕获、误差和峰值分配。eager 与 FP64 对照在大结构上需要更多显存。此工具的计时不包括外部邻居搜索或积分，不能代表完整 MD。

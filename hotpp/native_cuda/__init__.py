@@ -1,0 +1,158 @@
+"""Standalone CUDA graph for frozen short-range rank-2 MiaoNet potentials."""
+import ctypes as ct
+import copy
+import math
+import weakref
+
+import torch
+
+from ._binding import Frame, P, Weights, library
+
+
+def _check(error):
+    if error:
+        raise RuntimeError(error.decode())
+
+
+def _release(lib, instance, device):
+    with torch.cuda.device(device):
+        lib.hotpp_destroy(instance)
+
+
+class NativeInference:
+    """Single-frame CUDA E/F/virial/stress evaluator, with no autograd on replay.
+
+    Build once per frozen model. Supply current coordinates and a full directed
+    edge list with Cartesian periodic offsets every step. Outputs are borrowed
+    until the next call. Use one instance per concurrent CUDA stream.
+    """
+    backend = "native_cuda"
+
+    def __init__(self, model, *, properties=("energy","forces"), capacity_factor=1.05,
+                 capacity_multiple=256, compensated=False, radial_table="inline"):
+        self.properties = tuple(properties)
+        if not self.properties or set(self.properties) - {"energy","forces","virial","stress"}:
+            raise ValueError("Expected energy, forces, virial or stress")
+        if not (math.isfinite(capacity_factor) and capacity_factor >= 1
+                and isinstance(capacity_multiple, int) and capacity_multiple > 0):
+            raise ValueError("Invalid native capacity")
+        self.capacity_factor, self.capacity_multiple = capacity_factor, capacity_multiple
+        self.strain = bool({"virial","stress"}.intersection(self.properties))
+        self.device = next(model.parameters()).device
+        if self.device.type != "cuda" or any(
+                t.device != self.device or (t.is_floating_point() and t.dtype != torch.float32)
+                for t in model.parameters()):
+            raise ValueError("NativeInference requires a single-device CUDA FP32 model")
+        self.cutoff = float(model.cutoff)
+        self.capacity = self.captures = self.n = self.workspace_bytes = 0
+        self._finalizer = None
+        with torch.cuda.device(self.device):
+            major, minor = torch.cuda.get_device_capability()
+            self.compensated = bool(compensated and major >= 8)
+            self.radial_table = radial_table
+            self._weights = Weights(model, self.compensated, radial_table)
+            self._lib = library(10*major+minor)
+            if self._weights.exact is not None and not hasattr(self._lib, "hotpp_prepare_exact"):
+                raise RuntimeError("Rebuild the native library for interpolation-free inference")
+            self._stream = torch.cuda.current_stream(self.device)
+
+    def fresh(self):
+        """Share frozen parameters only, with independent buffers and graph lifetime."""
+        child = copy.copy(self)
+        child._stream = torch.cuda.current_stream(self.device)
+        child.capacity = child.captures = child.n = child.workspace_bytes = 0
+        child._finalizer = child._handle = None
+        child._inputs = child._outputs = None
+        return child
+
+    @property
+    def inputs(self):
+        return self._inputs
+
+    @property
+    def outputs(self):
+        return self._outputs
+
+    def raw_cuda_graph_exec(self):
+        """Borrowed executable for a fixed PyDyn plan. Retain this runtime."""
+        if not self._finalizer or not self._finalizer.alive:
+            raise RuntimeError("Missing native CUDA graph")
+        return self._lib.hotpp_executable(self._handle)
+
+    def _prepare(self, n, edges):
+        multiple = self.capacity_multiple
+        cap = max(1,math.ceil(edges*self.capacity_factor/multiple))*multiple
+        if cap >= (2**31-1)//3 or n*self._weights.potential.width*51 >= 2**31-1:
+            raise ValueError("Native input exceeds indexing limit")
+        if self._finalizer:
+            self._finalizer()
+        self.n = self.capacity = 0
+        def empty(*shape, dtype=torch.float32):
+            return torch.empty(shape, dtype=dtype, device=self.device)
+
+        raw = dict(atomic_number=empty(n,dtype=torch.long), idx_i=empty(cap,dtype=torch.long),
+                   idx_j=empty(cap,dtype=torch.long), coordinate=empty(n,3), offset=empty(cap,3))
+        if self.strain:
+            raw["scaling"] = empty(1,3,3)
+        if "stress" in self.properties:
+            raw["volume"] = empty(1)
+        outputs = {}
+        for key in self.properties:
+            if key == "energy":
+                out = empty(1, dtype=torch.float64)
+            else:
+                out = empty(n,3) if key == "forces" else empty(1,3,3)
+            outputs[key+"_p"] = out
+        ptrs = {k:v.data_ptr() for k,v in {**raw,**outputs}.items()}
+        frame = Frame(*(ptrs.get(k) for k in ("atomic_number","idx_i","idx_j","coordinate",
+                                             "offset","scaling","volume","energy_p","forces_p",
+                                             "virial_p","stress_p")))
+        handle, size = P(), ct.c_size_t()
+        args = (ct.byref(self._weights.potential), ct.byref(frame), n, cap,
+                self._stream.cuda_stream, ct.byref(handle), ct.byref(size))
+        if self._weights.exact is not None:
+            _check(self._lib.hotpp_prepare_exact(*args, self._weights.exact))
+        else:
+            _check(self._lib.hotpp_prepare(*args))
+        self._finalizer = weakref.finalize(self, _release, self._lib, handle, self.device)
+        self._handle = handle
+        self._inputs, self._outputs = raw, outputs
+        self.n, self.capacity, self._active = n, cap, cap
+        self.workspace_bytes = size.value
+        self.captures += 1
+
+    @torch.no_grad()
+    def __call__(self, batch):
+        if torch.cuda.current_stream(self.device) != self._stream:
+            raise ValueError("Use the CUDA stream on which NativeInference was prepared")
+        n, e = batch["coordinate"].shape[0], batch["idx_i"].numel()
+        if n < 1 or ("n_atoms" in batch and batch["n_atoms"].numel() != 1):
+            raise ValueError("Expected one nonempty structure")
+        shapes = {"atomic_number":(n,), "coordinate":(n,3), "idx_i":(e,),
+                  "idx_j":(e,), "offset":(e,3)}
+        if self.strain:
+            shapes["scaling"] = (1,3,3)
+        if "stress" in self.properties:
+            shapes["volume"] = (1,)
+        for key, shape in shapes.items():
+            tensor = batch[key]
+            integer = key in ("atomic_number","idx_i","idx_j")
+            types = (torch.int32,torch.int64) if integer else (torch.float32,torch.float64)
+            if (tensor.device != self.device or tensor.shape != shape or
+                    tensor.dtype not in types or tensor.layout != torch.strided):
+                raise ValueError(f"Invalid native input {key} (expected {shape} on {self.device})")
+        with torch.cuda.device(self.device):
+            if self.n != n or e > self.capacity:
+                self._prepare(n,e)
+            for key, target in self._inputs.items():
+                if key in ("idx_i","idx_j","offset"):
+                    target = target[:e]
+                target.copy_(batch[key])
+            if e < self._active:
+                self._inputs["idx_i"][e:self._active].fill_(torch.iinfo(torch.long).min)
+            self._active = e
+            _check(self._lib.hotpp_replay(self._handle,self._stream.cuda_stream))
+            return dict(self._outputs)
+
+
+__all__ = ["NativeInference"]
