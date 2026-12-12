@@ -116,6 +116,13 @@ class _InferenceMiaoNet(MiaoNet):
             block.node_block = _InferenceNodeBlock(block.node_block)
 
     def get_init_info(self, batch_data: Dict[str, torch.Tensor]):
+        if getattr(self, "_fused_topology", False):
+            # Build inside capture, once per step, even when only the identities
+            # of neighbors change. The graph owns a fresh dictionary each call.
+            from .fused_topology import build_topology
+            batch_data["_fused_csr"] = build_topology(
+                batch_data["idx_i"], batch_data["idx_j"], batch_data["coordinate"].shape[0]
+            )
         nodes = {0: self.embedding_layer(batch_data=batch_data)}
         edges = torch.jit.annotate(Dict[int, torch.Tensor], {})
         return nodes, edges
@@ -297,20 +304,24 @@ class _GraphReplay(nn.Module):
         capacity = int(self.inputs["idx_i"].numel())
         if edge_count > capacity or batch_data["idx_j"].numel() != edge_count:
             raise ValueError("Staged edge input exceeds the captured capacity")
+        # Validate the whole call before growing the active prefix. A failed
+        # longer call must never leave live edges in a future short replay.
+        for key, target in self.inputs.items():
+            source = batch_data[key]
+            if source.device != target.device or source.layout != torch.strided:
+                raise ValueError(f"CUDA replay device or layout changed for {key}")
+            if key in ("idx_i", "idx_j", "offset"):
+                if source.shape != (edge_count, *target.shape[1:]):
+                    raise ValueError(f"Invalid staged edge shape for {key}")
+            elif source.shape != target.shape:
+                raise ValueError(f"CUDA replay input shape changed for {key}")
         with torch.no_grad():
             for key, target in self.inputs.items():
                 source = batch_data[key]
-                if source.device != target.device:
-                    raise ValueError(f"CUDA replay device changed for {key}")
                 if key in ("idx_i", "idx_j", "offset"):
-                    if source.shape[0] != edge_count or source.shape[1:] != target.shape[1:]:
-                        raise ValueError(f"Invalid staged edge shape for {key}")
                     target[:edge_count].copy_(source)
-                else:
-                    if source.shape != target.shape:
-                        raise ValueError(f"CUDA replay input shape changed for {key}")
-                    if key not in self.static_input_keys:
-                        target.copy_(source)
+                elif key not in self.static_input_keys:
+                    target.copy_(source)
             if edge_count < self.physical_edge_count:
                 for name in ("idx_i", "idx_j"):
                     tail = self.inputs[name][edge_count : self.physical_edge_count]
@@ -415,6 +426,13 @@ class PreparedInference:
     ``reference`` must be an eager HotPP module, not a frozen TorchScript
     archive. ``properties`` and atom count are fixed for a captured graph;
     changing edge count within the reserved capacity does not recapture.
+    The default "fast" backend preserves the original execution path.
+    "flash" and "fused" are interchangeable names for the same HotPP Flash
+    rank-0/1/2 kernels. Both approximations below are opt-in under either name.
+    radial_table=True opts into validated radial interpolation. The "inline"
+    option evaluates the same interpolant inside the CUDA message kernels.
+    With compensated=True, eligible frozen channel maps use three FP16
+    products with FP32 accumulation. Validate both approximations for new models.
     ``static_input_keys`` is an advanced deployment option: callers must
     rebuild the runtime before any named tensor value changes.
     """
@@ -433,7 +451,23 @@ class PreparedInference:
         fuse_radial=False,
         distribute_padding=True,
         optimize_long_range=True,
+        backend="fast",
+        radial_table=False,
+        compensated=False,
     ):
+        if backend not in ("fast", "fused", "flash"):
+            raise ValueError("backend must be 'fast', 'fused' or 'flash'")
+        self.backend = backend
+        self._use_fused = backend in ("fused", "flash")
+        if compensated and not self._use_fused:
+            raise ValueError("Compensated projections require backend='fused' or 'flash'")
+        static_input_keys = tuple(static_input_keys)
+        if radial_table not in (True, False, "inline"):
+            raise ValueError("Expected radial_table=True, False or 'inline'")
+        if radial_table and (not self._use_fused or fuse_radial):
+            raise ValueError("radial_table requires backend='fused' or 'flash' without fuse_radial")
+        if self._use_fused and {"idx_i", "idx_j", "offset"}.intersection(static_input_keys):
+            raise ValueError("fused inference refreshes all edge inputs on every call")
         if capacity_multiple < 1 or capacity_factor < 1:
             raise ValueError(
                 "capacity_multiple must be positive and capacity_factor >= 1"
@@ -448,7 +482,7 @@ class PreparedInference:
         self.properties = list(properties)
         self.capacity_multiple = int(capacity_multiple)
         self.capacity_factor = float(capacity_factor)
-        self.static_input_keys = tuple(static_input_keys)
+        self.static_input_keys = static_input_keys
         self.staged_inputs = bool(staged_inputs)
         self.distribute_padding = bool(distribute_padding)
         if (
@@ -471,15 +505,25 @@ class PreparedInference:
                     raise ValueError("PreparedInference supports a long-range module only on the main MiaoNet")
         for block in main.en_equivalent_blocks:
             for mixing in block.node_block.graph_conv.rbf_mixing_list:
-                if mixing.linear.linear.bias is not None:
+                inner = getattr(mixing.linear, "linear", mixing.linear)
+                if inner.bias is not None:
                     raise ValueError(
                         "Zero-message padding requires bias-free radial mixing"
                     )
+                if self._use_fused and type(mixing.linear) is not ElementIndependentLinear:
+                    raise ValueError("Fused messages require element-independent radial mixing")
         if fuse_radial:
             _fuse_radial_factors(source)
+        self.fused_layers = ()
+        self.radial_table = radial_table
+        self.compensated = compensated
+        if self._use_fused:
+            from .fused_inference import prepare_fused
+            self.fused_layers = prepare_fused(main, self.radial_table, self.compensated)
         if flatten:
             source = _flatten_linears(source)
         self.model_dtype = next(source.parameters()).dtype
+        self.model_device = next(source.parameters()).device
         self.model = _StaticEnergyModel(source)
         if compile_model:
             self.model = torch.compile(self.model, dynamic=False)
@@ -487,6 +531,33 @@ class PreparedInference:
         self.key = None
         self.captures = 0
         self.capacity = 0
+
+    def predict_atoms(self, atoms):
+        """Evaluate one ASE Atoms object and return independent device tensors.
+
+        This convenience path builds neighbors on the CPU for every frame.
+        Call the runtime with a GPU batch directly if neighbors are available.
+        """
+        from .data.utils import AtomsDataset, atoms_collate_fn
+
+        if set(self.static_input_keys) - {"scaling"}:
+            raise ValueError("predict_atoms only supports static scaling")
+        if not len(atoms):
+            raise ValueError("predict_atoms expects a nonempty ASE structure")
+        # Never request labels from the attached ASE calculator.
+        frame = AtomsDataset.atoms_to_data(atoms, self.cutoff, properties=())
+        batch = atoms_collate_fn([frame])
+        batch["scaling"] = torch.eye(3, dtype=self.model_dtype).unsqueeze(0)
+        if "stress" in self.properties:
+            batch["volume"] = torch.tensor([atoms.get_volume()], dtype=self.model_dtype)
+        inputs = {
+            key: value.to(device=self.model_device,
+                          dtype=self.model_dtype if value.is_floating_point() else value.dtype)
+            for key, value in batch.items()
+        }
+        with torch.enable_grad():
+            output = self(inputs)
+        return {key: value.detach().clone() for key, value in output.items()}
 
     def _normalize_for_model(self, batch):
         normalized = dict(batch)
@@ -504,6 +575,22 @@ class PreparedInference:
         if batch["n_atoms"].numel() != 1 or batch["coordinate"].shape[0] == 0:
             raise ValueError("PreparedInference expects one nonempty structure per call")
         edge_count = batch["idx_i"].numel()
+        if self._use_fused:
+            if batch["coordinate"].device != self.model_device or torch.cuda.current_device() != self.model_device.index:
+                raise ValueError("Fused inputs, model and current CUDA device must match")
+            if any(k in batch for k in ("rij", "dij", "uij", "has_add_scaling", "_fused_csr")) or any(
+                name.startswith("moment") for name in batch
+            ):
+                raise ValueError("Pass fresh geometry without cached features to fused inference")
+            if (batch["idx_i"].shape != (edge_count,) or batch["idx_j"].shape != (edge_count,)
+                    or batch["offset"].shape != (edge_count, 3)
+                    or batch["coordinate"].shape != (batch["atomic_number"].shape[0], 3)):
+                raise ValueError("Invalid atom or directed edge shape for fused inference")
+            for key in ("idx_i", "idx_j"):
+                if batch[key].dtype not in (torch.int32, torch.int64):
+                    raise ValueError("Expected integer edge indices")
+            if not self.staged_inputs and any(batch[k].dtype != torch.float32 for k in ("coordinate", "offset", "scaling")):
+                raise ValueError("Use FP32 inputs or staged_inputs=True for fused inference")
         same_atoms = self.key is not None and self.key[0] == batch["coordinate"].shape
         capacity = self.capacity if same_atoms else 0
         if edge_count > capacity:
@@ -568,7 +655,14 @@ class PreparedInference:
                     (model_batch["offset"], padding_vector.expand(extra, 3))
                 )
         if self.key != key:
+            if self._use_fused and (
+                torch.get_float32_matmul_precision() != "highest" or torch.is_autocast_enabled()
+            ):
+                raise ValueError("Use FP32 highest without autocast when capturing fused inference")
             self.graph = None
+            # A failed resize cannot reuse the key of the discarded graph.
+            self.key = None
+            self.capacity = 0
             if self._lr_source is not None:
                 from hotpp.long_range_inference import prepare_long_range
                 strain = any(p in self.properties for p in ("virial", "stress"))
