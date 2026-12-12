@@ -1,6 +1,6 @@
 # HotPP 原生 CUDA 推理引擎
 
-该后端用于已有普通 MiaoNet 的短程推理，一张图处理一个结构。训练接口及权重格式保持原样。选择后端时以实际工作负载的测量为准，原生实现仍在优化。
+该后端用于已有普通 MiaoNet 的短程推理，一张图处理一个结构。直接使用训练好的权重，无需重训。需要同时覆盖 Flash 的其他配置时，建议通过 `backend="auto"` 选择执行路径。
 
 ## Python 调用
 
@@ -12,14 +12,14 @@ torch.set_float32_matmul_precision("highest")
 # 仅对可信训练产物加载完整 Python 对象
 model = torch.load("best.pt", map_location="cuda", weights_only=False)
 model = model.float().eval().requires_grad_(False)
-engine = PreparedInference(model, backend="native_cuda",
+engine = PreparedInference(model, backend="auto",
                            properties=("energy", "forces", "virial"),
                            radial_table="inline")
 result = engine(batch)
 energy = result["energy_p"].detach().clone()
 forces = result["forces_p"].detach().clone()
 virial = result["virial_p"].detach().clone()
-print(engine.backend, engine.captures, engine.capacity, engine.native.workspace_bytes)
+print(engine.backend, engine.fallback_reason, engine.captures, engine.capacity)
 ```
 
 在循环外构造实例。同一实例每次调用都会更新坐标、种类、边和周期偏移。直接调用返回借用的 GPU 张量，下一次调用可能覆盖其内容。单点也可以用 `engine.predict_atoms(atoms)`，由 ASE 在 CPU 上构建邻居，返回独立的 GPU 张量。需要应力时加上 `"stress"`。训练生成的完整模型可以直接使用，Lightning checkpoint 需先恢复成模型对象，TorchScript 导出物不能直接用作构造参数。
@@ -28,12 +28,23 @@ print(engine.backend, engine.captures, engine.capacity, engine.native.workspace_
 |---|---|
 | 直接调用原始模型 | PyTorch eager，可将独立副本转成 FP64 作对照 |
 | `backend="fast"` | 原有优化版，仍是默认入口 |
+| `backend="auto"` | 准备时选择下述两条路径之一。通过 `engine.backend` 查看实际结果 |
 | `backend="flash"` 或 `"fused"` | 同一套 Triton 融合内核。完整测速配置还需显式设置 `radial_table="inline", compensated=True` |
 | `backend="native_cuda"` | 专用 CUDA C++ 图，原生求导，默认严格 FP32 矩阵乘法，能量用 FP64 累加 |
 
-`compile_model` 和 `flatten` 是旧后端的 PyTorch 调度选项。原生引擎直接创建 CUDA Graph，热路径不经过 `torch.compile`、PyTorch 自动微分或 Triton 消息内核。通过 `PreparedInference` 调用时，`radial_table=False` 为默认值，逐层计算原始径向网络及一阶导数，使用额外的逐边暂存空间。显式设为 `"inline"` 启用经过建表校验的三次插值近似。换势后应先用多帧数据核验。兼容性检查失败会报告具体错误，不会无提示切换到其他后端。可以用同一份模型另建一个 Flash、fast 或 eager 参考实例。
+自动选择只在构造时进行一次。普通的 64 通道短程 FP32 模型、`radial_table="inline"`、`compensated=False` 且没有分阶段或静态输入时，优先使用原生引擎。其余配置，包括附加势、长程项、其他通道数、显式补偿投影、未启用插值或缺少原生库时，保留完整 Flash 模型及其原有约束。通过 `engine.fallback_reason` 查看原因。不会逐帧计时选路，不能保证所有显卡和输入下都最快。显式选择 `native_cuda` 或 `flash` 会固定该后端。权重处理、建图或执行中的错误会直接报告。
 
-## 支持范围
+`compile_model` 和 `flatten` 是 PyTorch 调度选项。原生引擎直接创建 CUDA Graph，热路径不经过 `torch.compile`、PyTorch 自动微分或 Triton 消息内核。通过 `PreparedInference` 调用时，`radial_table=False` 为默认值，逐层计算原始径向网络及一阶导数，使用额外的逐边暂存空间。显式设为 `"inline"` 启用经过建表校验的三次插值近似。换势后应先用多帧数据核验。
+
+## 分子动力学中的位力
+
+常规测试请求 `("energy", "forces")`。需要压力或晶胞演化时加上 `"virial"`，需要势能对应的应力时再加 `"stress"` 并传入当前体积。两者共用同一份应变梯度，满足 `stress_p * volume = -virial_p`。动能对压力的贡献由外部动力学程序计算。
+
+- 原生路径利用每条边已有的位移梯度，以 FP64 分块累加九个位力分量，再合并各块结果。周期自镜像也参与位力计算。仅请求能量和力时不分配该工作区。
+- Flash 和 fused 对单结构的坐标、周期偏移和晶胞应用同一个应变矩阵。反向通过矩阵乘法直接求应变梯度。填充边按当前应变下的长度归一化，保持在截断之外。应变应是可逆的物理形变。显式声明静态的输入仍需调用者保证不变。
+- 两条路径都随当步输入重新计算几何量、消息与梯度。保留固定容量的图可以减少调度开销，原子位置、周期偏移及邻居身份均可变化。
+
+## 原生引擎的支持范围
 
 - Linux 或 WSL，单 NVIDIA GPU。输入模型是冻结的 FP32 MiaoNet，可附加 GroundEnergy。训练时保存的 FP64 cutoff 元数据可读。
 - 原子类型嵌入、`node_j`、无边更新、全程等宽 16、32、64、128 通道、0→0/1/2 的首层、零个或多个完整 0/1/2 中间层以及 0/1/2→0 的末层。支持 TensorSilu、Bessel 加平滑 MLP、无偏置且与元素无关的径向混合、标量能量 MLP 读出。
@@ -44,7 +55,7 @@ print(engine.backend, engine.captures, engine.capacity, engine.native.workspace_
 
 调用者提供一帧的完整有向物理边。所有张量位于当前 GPU，整数可用 int32 或 int64。索引从零开始。长度单位 Å，能量单位 eV。
 
-大晶胞建议用 FP64 提供 `coordinate` 和 `offset`。只要其中之一为 FP64，引擎就用双精度缓冲两者，在 GPU 上先算 `x[j] + offset − x[i]`，再将相对位移转成 FP32 用于网络计算。这样可避免较大的绝对坐标分别舍入后再相减。已经舍入的输入无法还原。网络权重、应变矩阵和体积仍为 FP32。两者都为 FP32 时保留原单精度路径。可从 `engine.native.geometry_dtype` 查看本次输入精度。切换精度会重新建图，连续调用建议保持输入类型一致。`predict_atoms` 在原生后端自动保留 ASE 的双精度几何。
+通用输入使用 FP32。若 `engine.backend == "native_cuda"`，大晶胞建议用 FP64 提供 `coordinate` 和 `offset`。只要其中之一为 FP64，引擎就用双精度缓冲两者，在 GPU 上先算 `x[j] + offset − x[i]`，再将相对位移转成 FP32 用于网络计算。这样可避免较大的绝对坐标分别舍入后再相减。已经舍入的输入无法还原。网络权重、应变矩阵和体积仍为 FP32。两者都为 FP32 时保留原单精度路径。可从 `engine.native.geometry_dtype` 查看本次输入精度。切换精度会重新建图，连续调用建议保持输入类型一致。`predict_atoms` 在原生后端自动保留 ASE 的双精度几何。
 
 | 字段 | 形状 | 含义 |
 |---|---|---|
@@ -58,7 +69,7 @@ print(engine.backend, engine.captures, engine.capacity, engine.native.workspace_
 
 调用者负责按当前几何和物理 cutoff 生成完整有向边，建议在 FP64 下完成邻居筛选。原生引擎不搜索邻居。每次重放都用当前边重建双向 CSR，重新计算距离和方向，随后在各层共享。邻居数减少时跳过容量内多余的槽位。Python 入口在原子数改变或边数超容量时重新建图。直接调用 C++ 时由调用方在写入前检查容量，空槽的中心索引用 `INT64_MIN` 标记。
 
-每个并发执行流使用独立实例。可在目标流上调用 `engine.fresh_native()` 共享同一设备上的冻结权重。跨流使用前须先等待权重准备完成。各实例独立持有输入、输出、工作区和图。模型权重变化后请重新构造实例。
+每个并发执行流使用独立实例。原生执行时可在目标流上调用 `engine.fresh_native()` 共享同一设备上的冻结权重。新流会自动等待权重准备完成。调用者仍需保证跨流提供的输入已经就绪。各实例独立持有输入、输出、工作区和图。模型权重变化后请重新构造实例。
 
 ## 计算与导数
 
@@ -153,9 +164,13 @@ C++ 也可向 `model.prepare(frame, n, capacity, stream, Geometry64{positions, o
 ## 回归与比较
 
 ```bash
-HOTPP_TEST_CUDA=1 python -m pytest -q unittests/test_native_cuda.py unittests/test_native_archive.py
+HOTPP_TEST_CUDA=1 python -m pytest -q unittests/test_native_cuda.py unittests/test_native_archive.py \
+  unittests/test_inference_auto.py unittests/test_inference_auto_components.py \
+  unittests/test_inference_strain.py unittests/test_benchmark_native.py
 python tools/benchmark_native.py --model /data/best.pt --structure /data/POSCAR \
-  --output /data/benchmarks/run.json --windows 6 --profile
+  --output /data/benchmarks/run.json --windows 6 --virial --profile
 ```
+
+省略 `--virial` 可测能量和力。用 `--stress` 同时测能量、力、位力和应力，并检查符号与体积。与双精度对照相比，能量差按原子数归一化，力取分量最大绝对误差，位力差除以原子数，应力差乘体积后除以原子数。仅比较两条加速路径时可指定 `--routes flash native_cuda`。
 
 使用可信的原始模型和仓库外的输出路径。比较同一帧的完整能量及力，预热后交替执行。用每轮的耗时比值取中位数，分别记录初始化、图捕获、误差和峰值分配。eager 与 FP64 对照在大结构上需要更多显存。此工具的计时不包括外部邻居搜索或积分。独立文件的 C++ 验证器与九帧重放程序需要单独编译，在 `unittests/test_native_archive.py` 开头附有构建命令和两个可选环境变量。缺少相关程序时，pytest 会跳过对应的独立程序测试。

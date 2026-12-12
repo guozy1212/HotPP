@@ -149,7 +149,21 @@ def _make_inference_variant(reference):
 
 @torch.compiler.disable
 def _prepare_strained_geometry(batch_data):
-    add_scaling(batch_data)
+    if "has_add_scaling" in batch_data:
+        return
+    scaling = batch_data["scaling"]
+    if scaling.shape[0] != 1:
+        add_scaling(batch_data)
+        return
+    # All atoms and periodic images share this strain. The backward pass
+    # contracts X.T @ dX directly instead of scattering E separate 3x3s.
+    matrix = scaling[0]
+    batch_data["coordinate"] = batch_data["coordinate"] @ matrix
+    if "cell" in batch_data:
+        batch_data["cell"] = batch_data["cell"] @ scaling
+    if "offset" in batch_data:
+        batch_data["offset"] = batch_data["offset"] @ matrix
+    batch_data["has_add_scaling"] = torch.tensor(True)
 
 
 @torch.compiler.disable
@@ -420,6 +434,33 @@ def _flatten_linears(model):
     return model.eval().requires_grad_(False)
 
 
+def _auto_flash_reason(reference, radial_table, compensated, staged_inputs, static_input_keys, fuse_radial):
+    """Pick a compatible plan once. Never switch plans on an execution error."""
+    if staged_inputs or static_input_keys:
+        return "staged or static inputs use the Flash input contract"
+    if fuse_radial or radial_table != "inline":
+        return "automatic native selection requires radial_table='inline'"
+    if compensated:
+        return "preserving the requested Flash compensated projections"
+    from .native_cuda.compatibility import flash_reason
+    reason = flash_reason(reference)
+    if reason is not None:
+        return reason
+    device = next(reference.parameters()).device
+    if device.type != "cuda" or any(p.device != device for p in reference.parameters()):
+        return "native execution requires a single CUDA device"
+    # Check just the toolchain / shared library here. Errors in weight packing,
+    # graph capture or execution must reach the caller, including CUDA OOM.
+    import subprocess
+    from .native_cuda import library
+    major, minor = torch.cuda.get_device_capability(device)
+    try:
+        library(10 * major + minor)
+    except (OSError, subprocess.CalledProcessError, RuntimeError, AttributeError, ValueError) as error:
+        return f"native library unavailable: {error}"
+    return None
+
+
 class PreparedInference:
     """Prepare one frozen ordinary MiaoNet for repeated CUDA inference.
 
@@ -427,6 +468,8 @@ class PreparedInference:
     archive. ``properties`` and atom count are fixed for a captured graph;
     changing edge count within the reserved capacity does not recapture.
     The default "fast" backend preserves the original execution path.
+    "auto" uses the verified inline 64-channel native plan when compatible,
+    otherwise Flash. Inspect backend and fallback_reason after construction.
     "flash" and "fused" are interchangeable names for the same HotPP Flash
     rank-0/1/2 kernels. Both approximations below are opt-in under either name.
     radial_table=True opts into validated radial interpolation. The "inline"
@@ -455,10 +498,10 @@ class PreparedInference:
         radial_table=False,
         compensated=False,
     ):
-        if backend not in ("fast", "fused", "flash", "native_cuda"):
-            raise ValueError("backend must be 'fast', 'fused', 'flash' or 'native_cuda'")
-        self.backend = backend
-        self._use_fused = backend in ("fused", "flash")
+        if backend not in ("fast", "fused", "flash", "native_cuda", "auto"):
+            raise ValueError("backend must be 'fast', 'fused', 'flash', 'native_cuda' or 'auto'")
+        self.requested_backend = backend
+        self.fallback_reason = None
         if compensated and backend == "fast":
             raise ValueError("Compensated projections require 'fused', 'flash' or 'native_cuda'")
         static_input_keys = tuple(static_input_keys)
@@ -493,6 +536,13 @@ class PreparedInference:
             raise ValueError(
                 "Staged virial/stress inference requires scaling to be static"
             )
+        if backend == "auto":
+            self.fallback_reason = _auto_flash_reason(
+                reference, radial_table, compensated, staged_inputs, static_input_keys, fuse_radial
+            )
+            backend = "flash" if self.fallback_reason else "native_cuda"
+        self.backend = backend
+        self._use_fused = backend in ("fused", "flash")
         if backend == "native_cuda":
             if fuse_radial or radial_table not in (False, "inline"):
                 raise ValueError("native_cuda requires radial_table=False or 'inline' without fuse_radial")
@@ -599,23 +649,25 @@ class PreparedInference:
         return normalized
 
     def __call__(self, batch):
+        if self._use_fused or self.backend == "native_cuda":
+            if any(k in batch for k in ("rij", "dij", "uij", "has_add_scaling", "_fused_csr")) or any(
+                name.startswith("moment") for name in batch
+            ):
+                raise ValueError("Pass fresh geometry without cached features to fused inference")
         if self.backend == "native_cuda":
-            if self.native.captures == 0:
+            if not self.native.capacity:
                 self.native.capacity_factor = self.capacity_factor
                 self.native.capacity_multiple = self.capacity_multiple
-            outputs = self.native(batch)
-            self.capacity, self.captures = self.native.capacity, self.native.captures
-            return outputs
+            try:
+                return self.native(batch)
+            finally:
+                self.capacity, self.captures = self.native.capacity, self.native.captures
         if batch["n_atoms"].numel() != 1 or batch["coordinate"].shape[0] == 0:
             raise ValueError("PreparedInference expects one nonempty structure per call")
         edge_count = batch["idx_i"].numel()
         if self._use_fused:
             if batch["coordinate"].device != self.model_device or torch.cuda.current_device() != self.model_device.index:
                 raise ValueError("Fused inputs, model and current CUDA device must match")
-            if any(k in batch for k in ("rij", "dij", "uij", "has_add_scaling", "_fused_csr")) or any(
-                name.startswith("moment") for name in batch
-            ):
-                raise ValueError("Pass fresh geometry without cached features to fused inference")
             if (batch["idx_i"].shape != (edge_count,) or batch["idx_j"].shape != (edge_count,)
                     or batch["offset"].shape != (edge_count, 3)
                     or batch["coordinate"].shape != (batch["atomic_number"].shape[0], 3)):
@@ -670,12 +722,16 @@ class PreparedInference:
                         capacity, dtype=model_batch["idx_i"].dtype,
                         device=model_batch["idx_i"].device,
                     ) % batch["coordinate"].shape[0]
-            padding_vector = model_batch["offset"].new_zeros((1, 3))
-            padding_vector[:, 0] = self.cutoff + 1
-            if any(p in self.properties for p in ("virial", "stress")):
-                padding_vector = padding_vector @ torch.linalg.inv(
-                    model_batch["scaling"].detach()[0]
-                )
+            if extra or self.staged_inputs:
+                padding_vector = model_batch["offset"].new_zeros((1, 3))
+                distance = self.cutoff + 1
+                if any(p in self.properties for p in ("virial", "stress")):
+                    # A dummy self-edge along x maps to the first row of S.
+                    # Only its length matters. Avoid a synchronizing inverse
+                    # and refresh the length on every dynamic strain change.
+                    row = model_batch["scaling"].detach()[0, 0]
+                    distance = distance / torch.linalg.vector_norm(row)
+                padding_vector[:, 0] = distance
             if extra:
                 for name in ("idx_i", "idx_j"):
                     indices = (

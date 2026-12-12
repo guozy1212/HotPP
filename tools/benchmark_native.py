@@ -1,8 +1,8 @@
-"""Paired short-range energy/force benchmark for an already trusted eager model.
+"""Paired short-range energy/force and optional virial benchmark for an already trusted eager model.
 
 Run from the checkout with HotPP installed, for example:
 python tools/benchmark_native.py --model /data/best.pt --structure /data/POSCAR \
-    --output /data/run.json --windows 6 --repeat 2 2 2 --profile
+    --output /data/run.json --windows 6 --repeat 2 2 2 --virial --profile
 
 A full PyTorch object can execute code. Use only trusted training outputs.
 The test runs on the current CUDA device. There is no MD integrator in this tool.
@@ -23,17 +23,20 @@ def digest(file):
     return hashlib.sha256(file.read_bytes()).hexdigest()
 
 
-def batch(atoms, cutoff):
+def batch(atoms, cutoff, *, with_volume=False):
     from ase.neighborlist import neighbor_list
     import torch
     i, j, image = neighbor_list("ijS", atoms, cutoff, self_interaction=False)
     n = len(atoms)
-    return dict(coordinate=torch.tensor(atoms.positions, dtype=torch.float64),
+    data = dict(coordinate=torch.tensor(atoms.positions, dtype=torch.float64),
                 offset=torch.tensor(image @ atoms.cell.array, dtype=torch.float64),
                 atomic_number=torch.tensor(atoms.numbers, dtype=torch.long),
                 idx_i=torch.tensor(i, dtype=torch.long), idx_j=torch.tensor(j, dtype=torch.long),
                 batch=torch.zeros(n, dtype=torch.long), n_atoms=torch.tensor([n]),
                 scaling=torch.eye(3, dtype=torch.float64)[None])
+    if with_volume:
+        data["volume"] = torch.tensor([atoms.get_volume()], dtype=torch.float64)
+    return data
 
 
 def memory():
@@ -43,16 +46,23 @@ def memory():
                 device_used=total-free)
 
 
-def errors(result, expected, n):
+def errors(result, expected, n, *, volume=None):
+    """Normalize energy and virial per atom, stress by V/N, forces per component."""
     import torch
     out = {}
-    for prop in ("energy", "forces"):
+    scales = {"energy": n, "forces": 1}
+    if "virial_p" in expected:
+        scales["virial"] = n
+    if "stress_p" in expected:
+        if volume is None or not 0 < volume < math.inf:
+            raise ValueError("Stress requires a finite, positive cell volume")
+        scales["stress"] = n / volume
+    for prop, scale in scales.items():
         k = prop+"_p"
         actual = result[k].detach().double().cpu()
         reference = expected[k]
         if actual.shape != reference.shape:
             raise RuntimeError(f"Wrong {prop} shape")
-        scale = n if prop == "energy" else 1
         delta = (actual-reference)/scale
         absolute = delta.abs().max().item()
         rms = delta.square().mean().sqrt().item()
@@ -61,6 +71,9 @@ def errors(result, expected, n):
         limit = 1.e-4 if prop == "energy" else 1.e-3
         if not absolute <= limit:
             raise RuntimeError(f"{prop} failed FP64 comparison: {absolute} > {limit}")
+    if "stress" in scales and "virial" in scales:
+        torch.testing.assert_close(result["stress_p"].detach().double() * volume,
+                                   -result["virial_p"].detach().double(), atol=1e-6, rtol=2e-5)
     return out
 
 
@@ -78,13 +91,24 @@ def profile(run):
     return dict(sorted(kernels.items(), key=lambda pair:-pair[1]))
 
 
-def compare(model, inputs, routes, windows, seconds, with_profile=False):
+def compare(model, inputs, routes, windows, seconds, with_profile=False, *,
+            virial=False, stress=False):
     """All routes use identical GPU batch values. No copying results inside timed windows."""
     import torch
     from hotpp.inference import PreparedInference
     n = inputs["coordinate"].shape[0]
     torch.set_float32_matmul_precision("highest")
     props = ["energy", "forces"]
+    volume = None
+    if virial or stress:
+        props.append("virial")
+    if stress:
+        if "volume" not in inputs or inputs["volume"].numel() != 1:
+            raise ValueError("Stress requires one cell volume")
+        volume = inputs["volume"].item()
+        if not 0 < volume < math.inf:
+            raise ValueError("Stress requires a finite, positive cell volume")
+        props.append("stress")
     m = copy.deepcopy(model).float().cuda().eval().requires_grad_(False)
     frozen = {k: v.detach().cpu().clone() for k,v in m.state_dict().items()}
     data = {k:v.to("cuda", dtype=torch.float32 if v.is_floating_point() else v.dtype)
@@ -102,7 +126,7 @@ def compare(model, inputs, routes, windows, seconds, with_profile=False):
                   input_sha256=hashlib.sha256(b"".join(x.numpy().tobytes() for x in inputs.values())).hexdigest(),
                   memory_scope="Bytes. Absolute allocator readings include earlier resident routes. "
                                "Device use includes other processes. Native workspace is external to Torch.",
-                  timing="Warm GPU E+F, synchronized wall time, prebuilt directed physical edges",
+                  timing="Warm GPU " + "+".join(props) + ", synchronized wall time, prebuilt directed physical edges",
                   windows=[])
     runtimes = {}
     calls = {}
@@ -140,7 +164,7 @@ def compare(model, inputs, routes, windows, seconds, with_profile=False):
         out = calls[name]()
         torch.cuda.synchronize()
         setup = time.perf_counter()-start
-        err = errors(out,reference,n)
+        err = errors(out,reference,n,volume=volume)
         del out
         rt = runtimes.get(name)
         native = getattr(rt,"native",None)
@@ -170,7 +194,7 @@ def compare(model, inputs, routes, windows, seconds, with_profile=False):
         result["windows"].append(row)
         print("pair",rep+1,{k:round(v,4) for k,v in row.items()},flush=True)
     for name,rec in result["routes"].items():
-        rec["post"] = errors(calls[name](),reference,n)
+        rec["post"] = errors(calls[name](),reference,n,volume=volume)
         rec["captures"] = getattr(runtimes.get(name),"captures",0)
         if name != "eager" and rec["captures"]!=1:
             raise RuntimeError("Unexpected recapture")
@@ -200,6 +224,8 @@ def main():
                         default=["eager","fast","flash","native_cuda"])
     parser.add_argument("--windows",type=int,default=6)
     parser.add_argument("--seconds",type=float,default=.6)
+    parser.add_argument("--virial", action="store_true", help="Time energy, forces and virial together")
+    parser.add_argument("--stress", action="store_true", help="Also return stress and check its sign and volume against virial (implies --virial)")
     parser.add_argument("--profile",action="store_true")
     args = parser.parse_args()
     if (len(args.routes)!=len(set(args.routes)) or "flash" not in args.routes or
@@ -217,11 +243,12 @@ def main():
     atoms = read(args.structure,index=0).repeat(tuple(args.repeat))
     # Only use an explicitly supplied, trusted model from your own training pipeline.
     model = torch.load(args.model,map_location="cpu",weights_only=False)
-    data = batch(atoms,float(model.cutoff))
-    result = compare(model,data,args.routes,args.windows,args.seconds,args.profile)
+    data = batch(atoms,float(model.cutoff),with_volume=args.stress)
+    result = compare(model,data,args.routes,args.windows,args.seconds,args.profile,
+                     virial=args.virial,stress=args.stress)
     root = Path(hotpp.__file__).resolve().parent
     result["source"] = {str(p.relative_to(root)):digest(p) for p in root.rglob("*")
-                        if p.suffix in (".py",".cu",".h",".cpp")}
+                        if p.suffix in (".py",".cu",".cuh",".h",".cpp")}
     result.update(model=digest(args.model),structure=digest(args.structure),repeat=args.repeat,
                   paired_rounds=args.windows,screening=args.windows<6)
     with output.open("x",encoding="utf8") as f:

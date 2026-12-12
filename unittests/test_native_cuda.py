@@ -175,6 +175,84 @@ def test_native_public_api_and_radial_modes(radial_table):
 
 
 @_GPU
+def test_fresh_native_waits_for_shared_weights_and_replays(monkeypatch):
+    """A second stream can consume the frozen weights before the first call."""
+    from hotpp.inference import PreparedInference
+
+    frames = _frames()
+    model = _model(64)
+    reference = copy.deepcopy(model).double()
+    stream = torch.cuda.Stream()
+    parent = PreparedInference(model.cuda(), backend="native_cuda", properties=_PROPS,
+                               radial_table="inline", capacity_multiple=64)
+    # Capture can synchronize implicitly. Check the dependency itself as well
+    # as numerical results so a fast setup cannot hide a missing stream wait.
+    waits = []
+    wait_event = torch.cuda.Stream.wait_event
+
+    def observe_wait(current, event):
+        if current == stream:
+            waits.append(event)
+        return wait_event(current, event)
+
+    with torch.cuda.stream(stream), monkeypatch.context() as patch:
+        patch.setattr(torch.cuda.Stream, "wait_event", observe_wait)
+        child = parent.fresh_native()
+    assert any(event is parent.native._weights_ready for event in waits)
+    assert child.native._weights is parent.native._weights
+    assert child.captures == parent.captures == 0
+    for a, b in (("right", "left"), ("isolated", "tilted"), ("left", "right")):
+        with torch.cuda.stream(stream):
+            other = child(_device(frames[b]))
+        own = parent(_device(frames[a]))
+        _check(own, _oracle(reference, frames[a]), frames[a])
+        with torch.cuda.stream(stream):
+            _check(other, _oracle(reference, frames[b]), frames[b])
+        assert child.captures == parent.captures == 1
+        assert child.native.raw_cuda_graph_exec() != parent.native.raw_cuda_graph_exec()
+        assert own["forces_p"].data_ptr() != other["forces_p"].data_ptr()
+
+
+@_GPU
+def test_native_failed_growth_clears_graph_and_recovers():
+    """A failed replacement invalidates the old graph without counting a capture."""
+    from hotpp.inference import PreparedInference
+
+    model = _model(64)
+    reference = copy.deepcopy(model).double()
+    engine = PreparedInference(model.cuda(), backend="native_cuda", properties=_PROPS,
+                               radial_table="inline", capacity_factor=1., capacity_multiple=1)
+    frames = _frames()
+    small, large = frames["isolated"], frames["left"]
+    _check(engine(_device(small)), _oracle(reference, small), small)
+    native = engine.native
+    old = native._finalizer
+    assert old.alive and native.raw_cuda_graph_exec() and native.workspace_bytes > 0
+    assert 0 < engine.capacity == native.capacity < len(large["idx_i"])
+    # The native descriptor check rejects this before any packing kernel.
+    projection = native._weights.layers[1].projection[0].forward
+    address = projection.w
+    try:
+        projection.w = None
+        with pytest.raises(RuntimeError, match="body projection"):
+            engine(_device(large))
+    finally:
+        projection.w = address
+    assert not old.alive
+    assert native._finalizer is native._handle is None
+    assert native.inputs is native.outputs is native.geometry_dtype is None
+    assert engine.capacity == native.capacity == native.n == native._active == native.workspace_bytes == 0
+    assert engine.captures == native.captures == 1
+    with pytest.raises(RuntimeError, match="Missing native CUDA graph"):
+        native.raw_cuda_graph_exec()
+    for frame in (large, small):
+        _check(engine(_device(frame)), _oracle(reference, frame), frame)
+        assert engine.captures == native.captures == 2
+        assert engine.capacity == native.capacity == len(large["idx_i"])
+        assert native.raw_cuda_graph_exec() and native.workspace_bytes > 0
+
+
+@_GPU
 def test_independent_knot_spacing_and_energy_workspace(monkeypatch):
     """One finer layer must not change the other layers' interval indices."""
     from hotpp.native_cuda import NativeInference, _binding

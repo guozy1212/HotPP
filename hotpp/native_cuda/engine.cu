@@ -243,43 +243,73 @@ __global__ void readout(Potential p, Frame f, int n, float* z, bool backward) {
         atomicAdd(f.energy,double(site+p.ground[f.species[i]]));
     }
 }
+__device__ __forceinline__ double sum_warp(double value) {
+    #pragma unroll
+    for(int d=16;d>0;d>>=1) value+=__shfl_down_sync(0xffffffffu,value,d);
+    return value;
+}
 template<bool strain>
 __global__ void chain(Geometry g, Frame f, double* virial, Geometry64 wide) {
     const int e=blockIdx.x*blockDim.x+threadIdx.x;
-    if (e >= g.e || g.i[e]<0) return;
-    // Features use internal ranks. Positions, forces and virials always
-    // use the original endpoints of this physical edge.
-    const int i=f.src[e],j=f.dst[e];
-    float4 u=g.du[e], a=g.grad[e];
-    const float dot=u.x*a.x+u.y*a.y+u.z*a.z;
-    float dr[3] = {(a.x-dot*u.x)/u.w+a.w*u.x,
-                   (a.y-dot*u.y)/u.w+a.w*u.y,
-                   (a.z-dot*u.z)/u.w+a.w*u.z};
-    if (strain) {
-        #pragma unroll
-        for (int q=0;q<3;q++) {
-            const double r=wide.positions ?
-                wide.positions[3*j+q]+wide.offsets[3*e+q]-wide.positions[3*i+q] :
-                double(f.positions[3*j+q]+f.offsets[3*e+q]-f.positions[3*i+q]);
+    double tensor[9]={};
+    if (e<g.e && g.i[e]>=0) {
+        // Features use internal ranks. Positions, forces and virials always
+        // use the original endpoints of this physical edge.
+        const int i=f.src[e],j=f.dst[e];
+        float4 u=g.du[e], a=g.grad[e];
+        const float dot=u.x*a.x+u.y*a.y+u.z*a.z;
+        float dr[3] = {(a.x-dot*u.x)/u.w+a.w*u.x,
+                       (a.y-dot*u.y)/u.w+a.w*u.y,
+                       (a.z-dot*u.z)/u.w+a.w*u.z};
+        if constexpr (strain) {
             #pragma unroll
-            for (int k=0;k<3;k++) atomicAdd(virial+q*3+k,-r*dr[k]);
+            for (int q=0;q<3;q++) {
+                const double r=wide.positions ?
+                    wide.positions[3*j+q]+wide.offsets[3*e+q]-wide.positions[3*i+q] :
+                    double(f.positions[3*j+q]+f.offsets[3*e+q]-f.positions[3*i+q]);
+                #pragma unroll
+                for (int k=0;k<3;k++) tensor[q*3+k]=-r*dr[k];
+            }
+        }
+        if(f.forces && i!=j) {
+            #pragma unroll
+            for (int q=0;q<3;q++) {
+                // Like AtomicModule, differentiate with respect to the strained
+                // Cartesian coordinates. Only the virial uses the initial frame.
+                const float val=dr[q];
+                atomicAdd(f.forces+3*i+q,val);
+                atomicAdd(f.forces+3*j+q,-val);
+            }
         }
     }
-    if(f.forces && i!=j) {
+    if constexpr (strain) {
+        // Include periodic self images. Padding lanes contribute zero and
+        // participate in both reductions, including in a partial final CTA.
+        __shared__ double partial[B/32][9];
         #pragma unroll
-        for (int q=0;q<3;q++) {
-            // Like AtomicModule, differentiate with respect to the strained
-            // Cartesian coordinates. Only the virial uses the initial frame.
-            const float val=dr[q];
-            atomicAdd(f.forces+3*i+q,val);
-            atomicAdd(f.forces+3*j+q,-val);
+        for(int k=0;k<9;k++) {
+            const double value=sum_warp(tensor[k]);
+            if(threadIdx.x%32==0) partial[threadIdx.x/32][k]=value;
+        }
+        __syncthreads();
+        const int k=threadIdx.x;
+        if(k<9) {
+            double value=0;
+            #pragma unroll
+            for(int w=0;w<B/32;w++) value+=partial[w][k];
+            virial[k*gridDim.x+blockIdx.x]=value;
         }
     }
 }
-__global__ void finish(Frame f,const double* v) {
-    const int k=threadIdx.x;
-    if(f.virial) f.virial[k]=float(v[k]);
-    if(f.stress) f.stress[k]=-float(v[k])/f.volume[0];
+__global__ void finish(Frame f,const double* v,int count) {
+    const int k=threadIdx.x/32, lane=threadIdx.x%32;
+    double sum=0;
+    for(int p=lane;p<count;p+=32) sum+=v[k*count+p];
+    sum=sum_warp(sum);
+    if(lane==0) {
+        if(f.virial) f.virial[k]=float(sum);
+        if(f.stress) f.stress[k]=-float(sum)/f.volume[0];
+    }
 }
 
 struct Engine {
@@ -346,7 +376,7 @@ struct Launch {
     // A vector-ready caller can share a single immutable copy across graphs.
     bool prepacked=false;
     std::vector<float4*> tables;
-    bool derivatives=true;
+    bool derivatives=true, strain=false;
     float *radial_scratch=nullptr;
     std::vector<Tape> tape;
     float *state[3], *temp[3], *paths;
@@ -377,7 +407,7 @@ struct Launch {
         }
         scan=a.get<char>(std::max(scan_size,sort_size));
         blas=a.get<char>(blas_size);
-        virial=a.get<double>(9);
+        virial=strain ? a.get<double>(size_t(9)*blocks(e)) : nullptr;
         const size_t nc=size_t(n)*c;
         // General paths materialize all 51 channels per intermediate
         // component group, or just the endpoint moments at depth two.
@@ -445,7 +475,6 @@ struct Launch {
         const int n=g.n,c=g.c;
         if(f.energy) check(cudaMemsetAsync(f.energy,0,sizeof(double),s));
         if(f.forces) check(cudaMemsetAsync(f.forces,0,3*n*sizeof(float),s));
-        if(f.scaling) check(cudaMemsetAsync(virial,0,9*sizeof(double),s));
         check(cudaMemsetAsync(g.ip,0,(n+1)*sizeof(int),s));
         check(cudaMemsetAsync(g.jp,0,(n+1)*sizeof(int),s));
         if(rank) {
@@ -596,7 +625,7 @@ struct Launch {
             for(int l=p.count-2;l>=0;l--) pass(l,true);
             if(f.scaling) {
                 chain<true><<<blocks(g.e),B,0,s>>>(g,f,virial,wide);
-                finish<<<1,9,0,s>>>(f,virial);
+                finish<<<1,9*32,0,s>>>(f,virial,blocks(g.e));
             } else {
                 chain<false><<<blocks(g.e),B,0,s>>>(g,f,nullptr,wide);
             }
@@ -638,6 +667,7 @@ static const char *prepare_impl(const Potential* p, const Frame* f, int n, int e
         run.wide=wide;
         run.networks=networks;
         run.derivatives=f->forces || f->scaling;
+        run.strain=f->scaling!=nullptr;
         if(!networks && shared_cutoff(*p)) run.packed=p;
         if(prepacked && !run.packed) throw std::invalid_argument("Invalid packed radial layout");
         run.prepacked=prepacked;

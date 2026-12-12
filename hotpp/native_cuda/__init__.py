@@ -44,9 +44,8 @@ class NativeInference:
                 for t in model.parameters()):
             raise ValueError("NativeInference requires a single-device CUDA FP32 model")
         self.cutoff = float(model.cutoff)
-        self.capacity = self.captures = self.n = self.workspace_bytes = 0
-        self.geometry_dtype = None
-        self._finalizer = None
+        self.captures = 0
+        self._clear_graph_state()
         with torch.cuda.device(self.device):
             major, minor = torch.cuda.get_device_capability()
             self.compensated = bool(compensated and major >= 8)
@@ -57,15 +56,22 @@ class NativeInference:
             if self._weights.exact is not None and not hasattr(self._lib, "hotpp_prepare_exact"):
                 raise RuntimeError("Rebuild the native library for interpolation-free inference")
             self._stream = torch.cuda.current_stream(self.device)
+            # Children only depend on the frozen weights and packed tables.
+            self._weights_ready = self._stream.record_event()
+
+    def _clear_graph_state(self):
+        self.n = self.capacity = self.workspace_bytes = self._active = 0
+        self.geometry_dtype = None
+        self._finalizer = self._handle = None
+        self._inputs = self._outputs = None
 
     def fresh(self):
         """Share frozen parameters only, with independent buffers and graph lifetime."""
         child = copy.copy(self)
+        child._clear_graph_state()
+        child.captures = 0
         child._stream = torch.cuda.current_stream(self.device)
-        child.capacity = child.captures = child.n = child.workspace_bytes = 0
-        child.geometry_dtype = None
-        child._finalizer = child._handle = None
-        child._inputs = child._outputs = None
+        child._stream.wait_event(self._weights_ready)
         return child
 
     @property
@@ -83,13 +89,18 @@ class NativeInference:
         return self._lib.hotpp_executable(self._handle)
 
     def _prepare(self, n, edges, geometry_dtype):
+        # Release the old graph before allocating its replacement. A failed
+        # growth leaves no borrowed buffers or stale capacity on this runtime.
+        try:
+            if self._finalizer is not None:
+                self._finalizer()
+        finally:
+            self._clear_graph_state()
         multiple = self.capacity_multiple
         cap = max(1,math.ceil(edges*self.capacity_factor/multiple))*multiple
         if cap >= (2**31-1)//3 or n*self._weights.potential.width*51 >= 2**31-1:
             raise ValueError("Native input exceeds indexing limit")
-        if self._finalizer:
-            self._finalizer()
-        self.n = self.capacity = 0
+
         def empty(*shape, dtype=torch.float32):
             return torch.empty(shape, dtype=dtype, device=self.device)
 
