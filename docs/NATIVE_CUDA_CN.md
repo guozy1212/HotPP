@@ -109,6 +109,8 @@ cmake --build build/native --parallel 3
 export HOTPP_NATIVE_LIBRARY="$PWD/build/native/libhotpp_native.so"
 ```
 
+补偿矩阵内核要求实现该指令的编译目标为 `compute_80` 或更高。仅含旧目标 PTX 的库即使在较新显卡上加载，也会在准备补偿路径时报告不兼容。可以按实际显卡重新编译，或使用严格 FP32。该检查不改变每步计算。
+
 离线加载功能可选，需要 OpenSSL 的 libcrypto。用 `hotpp.native_cuda.archive.export_model(model, path)` 离线保存新文件并记录返回的 SHA-256。文件包含处理后的模型参数，按原始权重的保密等级管理。C++ 调用方使用 `offline.h` 中的 `hotpp::offline::Model(path, expected_sha256)`，创建持有固定设备指针的 `Frame`，再用 `model.prepare(frame, n, capacity, stream)` 生成计划。每步更新输入缓冲，调用 `plan.replay(stream)`。保留所有缓冲区及其所有者直到流上工作完成。外部可信校验和用于验证来源，内部摘要只检验完整性。
 
 C++ 也可向 `model.prepare(frame, n, capacity, stream, Geometry64{positions, offsets})` 传入两块双精度设备缓冲。此时可以将 `frame.positions` 和 `frame.offsets` 置空。原四参数调用仍接受 FP32。升级旧预编译库后如需双精度输入，请重新编译。

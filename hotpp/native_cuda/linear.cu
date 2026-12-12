@@ -215,7 +215,9 @@ const PackedMatrices::Entry* PackedMatrices::find(const Linear& l) const {
 
 void PackedMatrices::collect(const Potential& p, bool derivatives) {
     entries.clear();
+    bool needs_mma=false;
     auto include=[&](const Linear& l) {
+        needs_mma |= l.hi!=nullptr;
         if (l.hi && l.lo && l.inverse && l.k>0 && l.n>0 && !(l.k%64) && !(l.n%64)
             && l.n/32<=65535 && size_t(l.k)*l.n<=INT32_MAX
             && aligned(l.hi,4) && aligned(l.lo,4) && aligned(l.inverse,8)
@@ -235,6 +237,17 @@ void PackedMatrices::collect(const Potential& p, bool derivatives) {
     }
     include(p.readout.forward);
     if (derivatives) include(p.readout.reverse);
+    if (needs_mma) {
+        // All MMA variants in this translation unit share __CUDA_ARCH__.
+        // Old PTX JIT-compiled on a newer GPU retains the pre-SM80 trap.
+        // Query the virtual target, not the device or binary version.
+        cudaFuncAttributes attr{};
+        const auto status=cudaFuncGetAttributes(&attr,compensated<4,true>);
+        if (status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        if (attr.ptxVersion<80)
+            throw std::runtime_error("Compensated HotPP requires a compute_80 or newer "
+                                     "CUDA build. Rebuild for the target GPU or disable compensation.");
+    }
 }
 
 bool PackedMatrices::enqueue(cudaStream_t stream) const {

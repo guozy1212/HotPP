@@ -393,8 +393,26 @@ static const char *prepare_impl(const Potential* p, const Frame* f, int n, int e
                                     cudaStream_t owner, void **result, size_t *bytes,
                                     const ExactRadial* networks, bool prepacked, Geometry64 wide={}) {
     try {
-        if(n<=0 || e<=0 || p->count<2 || p->width<=0 || size_t(n)*p->width*51>=INT32_MAX ||
+        if(!p || !p->layers || !f || !result || !bytes)
+            throw std::invalid_argument("Missing native model, frame or output descriptor");
+        if(n<=0 || e<=0 || p->count<2 || p->width<16 || p->width>128 ||
+           (p->width & (p->width-1)) || size_t(n)*p->width*51>=INT32_MAX ||
            e>=INT32_MAX/3) throw std::invalid_argument("Invalid native CUDA dimensions");
+        // Packing runs before capture. Validate the source tensors here so
+        // an invalid pointer cannot reach that kernel before message checks.
+        if(!networks) {
+            const auto alignment=prepacked ? alignof(float4) : alignof(float);
+            for(int l=0;l<p->count;++l) {
+                const auto* table=p->layers[l].radial.table;
+                if(!table || reinterpret_cast<uintptr_t>(table)%alignment)
+                    throw std::invalid_argument("Missing or misaligned native radial table");
+            }
+        }
+        if(!f->src || !f->dst || !f->species ||
+           (!wide.positions && (!f->positions || !f->offsets)) ||
+           ((f->virial || f->stress) && !f->scaling) ||
+           (f->stress && !f->volume))
+            throw std::invalid_argument("Incomplete native device frame");
         auto engine=std::make_unique<Engine>();
         Build b;
         Launch run;

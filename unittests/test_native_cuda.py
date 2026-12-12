@@ -216,6 +216,25 @@ def test_independent_knot_spacing_and_energy_workspace(monkeypatch):
 
 
 @_GPU
+def test_native_bad_table_fails_before_packing(runtime_factory):
+    """A rejected descriptor leaves the device and runtime usable."""
+    reference, make = runtime_factory
+    rt = make(64)
+    frame = _frames()["tilted"]
+    source = _device(frame)
+    radial = rt._weights.layers[1].radial
+    address = radial.table
+    for pointer in (None, address+1):
+        radial.table = pointer
+        with pytest.raises(RuntimeError, match="radial table"):
+            rt(source)
+        assert rt.captures == 0
+    radial.table = address
+    _check(rt(source), _oracle(reference, frame), frame)
+    assert rt.captures == 1
+
+
+@_GPU
 @pytest.mark.parametrize("spacing", [2.60, 3.70])
 def test_native_body_tile_boundary(runtime_factory, spacing):
     """The final five centers must read global sources, including periodic images."""
