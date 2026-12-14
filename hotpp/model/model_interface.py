@@ -79,6 +79,7 @@ class LitAtomicModule(pl.LightningModule):
                     self.model, self.p_dict["Train"]["targetProp"], self.loss_calculator,
                     mode=mode, compile_mode=acceleration.get("compileMode", "default"),
                     long_range=acceleration.get("longRange", False),
+                    cuda_graph=acceleration.get("cudaGraph", False),
                 ))
             loss, loss_dict = self._training_runtime(batch)
         # 训练：只记录当前 step 当前卡的值（实时显示，不跨卡同步）
