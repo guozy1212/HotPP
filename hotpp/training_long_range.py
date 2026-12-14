@@ -18,8 +18,9 @@ def geometry(cell):
 
 
 class Mesh(nn.Module):
-    def __init__(self, source, shape, device, dtype):
+    def __init__(self, source, shape, device, dtype, flash=False):
         super().__init__()
+        self.flash = flash
         self.shape = shape
         self.size = math.prod(shape)
         self.order = source.interpolation_order
@@ -47,11 +48,12 @@ class Mesh(nn.Module):
     def forward(self, positions, cell, atom_batch, q, d, alpha, norm, self_interaction):
         return pme_energy(positions, cell, atom_batch, q, d, alpha, norm,
                           self_interaction, self.grid, self.shifts, self.frequencies,
-                          self.influence, self.multiplicity, self.shape, self.interpolator)
+                          self.influence, self.multiplicity, self.shape, self.interpolator,
+                          flash=self.flash)
 
 
 def pme_energy(positions, cell, atom_batch, q, d, alpha, norm, self_interaction,
-               grid, shifts, frequencies, influence, multiplicity, shape, interpolator):
+               grid, shifts, frequencies, influence, multiplicity, shape, interpolator, flash=False):
         """One mesh group; all variable mesh dimensions enter as tensor inputs."""
         order = interpolator.interpolation_order
         size = math.prod(shape)
@@ -75,11 +77,15 @@ def pme_energy(positions, cell, atom_batch, q, d, alpha, norm, self_interaction,
         iz = (index[:,2]+sz[:,None]+shift) % shape[2]
         flat = atom_batch[None]*size+(ix*shape[1]+iy)*shape[2]+iz
         density = positions.new_zeros(cell.shape[0]*size).scatter_add(0, flat.reshape(-1), values.reshape(-1)).reshape((cell.shape[0],)+shape)
-        spectrum = torch.fft.rfftn(density, dim=(-3,-2,-1))
-        waves = 2*torch.pi*torch.einsum('xyzk,bjk->bxyzj', frequencies, inverse)
-        k2 = waves.square().sum(-1)
-        green = coulomb_green(k2, alpha)*influence
-        energy = .5*((spectrum.real.square()+spectrum.imag.square())*green*multiplicity).sum((-3,-2,-1), dtype=torch.float64)/volume
+        if flash:
+            from .training_spectrum import spectral_energy
+            energy = spectral_energy(density, inverse, frequencies, influence, multiplicity, alpha) / volume
+        else:
+            spectrum = torch.fft.rfftn(density, dim=(-3,-2,-1))
+            waves = 2*torch.pi*torch.einsum('xyzk,bjk->bxyzj', frequencies, inverse)
+            k2 = waves.square().sum(-1)
+            green = coulomb_green(k2, alpha)*influence
+            energy = .5*((spectrum.real.square()+spectrum.imag.square())*green*multiplicity).sum((-3,-2,-1), dtype=torch.float64)/volume
         if self_interaction:
             if q is not None:
                 energy = energy + charge_self_energy(torch.zeros_like(energy).index_add(0, atom_batch, q.square().double()), alpha)
@@ -89,8 +95,9 @@ def pme_energy(positions, cell, atom_batch, q, d, alpha, norm, self_interaction,
 
 
 class BatchedLongRange(nn.Module):
-    def __init__(self, source):
+    def __init__(self, source, flash=False):
         super().__init__()
+        self.flash = flash
         self.source = source
         self.meshes = OrderedDict()
         self.plan = None
@@ -118,10 +125,10 @@ class BatchedLongRange(nn.Module):
             offsets = [0]
             for count in counts: offsets.append(offsets[-1]+count)
             groups = []
-            for shape, ids in by_shape.items():
+            for shape, ids in (sorted(by_shape.items()) if self.flash else by_shape.items()):
                 mesh_key = (shape, device, dtype)
                 if mesh_key not in self.meshes:
-                    self.meshes[mesh_key] = Mesh(self.source, shape, device, dtype)
+                    self.meshes[mesh_key] = Mesh(self.source, shape, device, dtype, flash=self.flash)
                     if len(self.meshes) > 32: self.meshes.popitem(last=False)
                 atom_ids, local_batch = [], []
                 for local, global_id in enumerate(ids):
@@ -161,7 +168,7 @@ class BatchedLongRange(nn.Module):
                 self.source.alpha, self.source.norm_factor, self.source.self_interaction,
                 data['_pme_grid'], data['_pme_shifts'], data['_pme_frequencies'],
                 data['_pme_influence'], data['_pme_multiplicity'],
-                data['_pme_shape'].shape, self.interpolator)
+                data['_pme_shape'].shape, self.interpolator, flash=self.flash)
         if self.plan is None: raise RuntimeError('prepare(batch) before derivatives')
         if type(self.source) is DifferentiablePME:
             total = torch.zeros(cell.shape[0],device=positions.device,dtype=torch.float64)

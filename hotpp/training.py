@@ -61,6 +61,8 @@ def training_layout(model):
     for name, _ in variant.named_buffers(remove_duplicate=False):
         owner, _, field = name.rpartition(".")
         variant.get_submodule(owner)._buffers[field] = buffers[name]
+    from .training_element import optimize_element_linears
+    optimize_element_linears(variant)
     return variant
 
 
@@ -80,17 +82,22 @@ class TrainingPredictions(nn.Module):
         self.strain = "virial" in properties or "stress" in properties
         self.energy_bias = None
         self.register_buffer('energy_mean', None)
+        self.register_buffer('energy_bias_types', None)
         if separate_energy_bias:
             from .layer.tensor_readout import _InvariantEnergyReadout
-            from .layer.readout import ReadoutLayer, ReadoutMLP
+            from .layer.readout import ElementReadoutMLP, ReadoutLayer, ReadoutMLP
             main = model.models['main'] if hasattr(model, 'models') else model
             if isinstance(main.readout_layer, _InvariantEnergyReadout):
                 final_linear = main.readout_layer.output_layer
             elif (isinstance(main.readout_layer, ReadoutLayer)
                   and isinstance(main.readout_layer.layer_dict['site_energy'], ReadoutMLP)):
                 final_linear = main.readout_layer.layer_dict['site_energy'].layer2.linear
+            elif (isinstance(main.readout_layer, ReadoutLayer)
+                  and isinstance(main.readout_layer.layer_dict['site_energy'], ElementReadoutMLP)):
+                final_linear = main.readout_layer.layer_dict['site_energy'].layer2
+                self.energy_bias_types = final_linear.atomic_number_to_type
             else:
-                raise TypeError('Grouped PME training requires an element-independent energy readout')
+                raise TypeError('Unsupported grouped PME energy readout')
             # Constant site-energy terms have no coordinate/cell derivative.
             # Sum them using actual count tensors, outside the force graph.
             # This also avoids Inductor's incorrect symbolic bias reduction
@@ -141,7 +148,14 @@ class TrainingPredictions(nn.Module):
             if self.energy_mean is not None:
                 offset = self.energy_mean
                 if self.energy_bias is not None:
-                    offset = offset + self.energy_bias * self.energy_bias_scale
+                    if self.energy_bias_types is None:
+                        offset = offset + self.energy_bias * self.energy_bias_scale
+                    else:
+                        # ElementReadoutMLP owns one scalar per species. Keep
+                        # the original parameter live for the outer backward.
+                        types = self.energy_bias_types[batch['atomic_number']]
+                        biases = self.energy_bias[:, 0] * self.energy_bias_scale
+                        energy = energy.index_add(0, batch['batch'], biases[types])
                 energy = energy + batch['n_atoms'] * offset
             result["energy_p"] = energy
         if "virial" in self.properties:
@@ -168,13 +182,18 @@ class TrainingLoss(nn.Module):
 class TrainingRuntime:
     """Create lazily after device/dtype placement; keep outside checkpoint state."""
 
-    def __init__(self, model, properties, loss_calculator, mode="layout", compile_mode="default", long_range=False):
-        if mode not in ("layout", "functional", "compile"):
-            raise ValueError("Training acceleration mode must be layout, functional or compile")
+    def __init__(self, model, properties, loss_calculator, mode="layout", compile_mode="default",
+                 long_range=False, cuda_graph=False):
+        if mode not in ("layout", "functional", "compile", "flash"):
+            raise ValueError("Training acceleration mode must be layout, functional, compile or flash")
+        if cuda_graph and mode != "flash":
+            raise ValueError("Training cudaGraph requires mode=flash")
+        self.graph = None
+        self.fused_layers = ()
         from .model.pme import DifferentiablePME
         self._pme_runtime = None
         main = model.models['main'] if hasattr(model, 'models') else model
-        if long_range and mode != 'layout' and isinstance(getattr(main, 'lr_model', None), DifferentiablePME):
+        if long_range and mode in ('functional', 'compile') and isinstance(getattr(main, 'lr_model', None), DifferentiablePME):
             from .training_pme import PMETrainingRuntime
             self._pme_runtime = PMETrainingRuntime(model, properties, loss_calculator, mode, compile_mode)
             self.model = self._pme_runtime.model
@@ -182,12 +201,15 @@ class TrainingRuntime:
             self.mode, self.properties, self.loss_calculator = mode, list(properties), loss_calculator
             return
         self.model = training_layout(model)
+        if mode == "flash":
+            from .training_flash import install
+            self.fused_layers = install(self.model)
         self.long_range = []
         if long_range:
             from .training_long_range import BatchedLongRange
             for part in list(self.model.modules()):
                 if getattr(part, "lr_model", None) is not None:
-                    part.lr_model = BatchedLongRange(part.lr_model)
+                    part.lr_model = BatchedLongRange(part.lr_model, flash=mode == "flash")
                     self.long_range.append(part.lr_model)
             if len(self.long_range) > 1:
                 raise ValueError("Training acceleration supports one long-range main potential")
@@ -195,7 +217,10 @@ class TrainingRuntime:
         self.loss_calculator = loss_calculator
         self.mode = mode
         self.kernel = None
-        if mode != "layout":
+        if cuda_graph:
+            from .training_graph import FlashGraph
+            self.graph = FlashGraph(self)
+        if mode in ("functional", "compile"):
             predictions = TrainingPredictions(self.model, properties)
             self.kernel = TrainingLoss(predictions, loss_calculator)
             if mode == "compile":
@@ -203,6 +228,12 @@ class TrainingRuntime:
                 self.kernel = torch.compile(self.kernel, dynamic=True, fullgraph=True, mode=compile_mode)
 
     def __call__(self, batch):
+        if self.mode == "flash" and (torch.is_autocast_enabled() or
+                                     torch.get_float32_matmul_precision() != "highest"):
+            raise ValueError("Flash training requires FP32 highest without autocast")
+        if self.mode == "flash" and any(k in batch for k in (
+                "rij", "dij", "uij", "has_add_scaling", "_fused_csr", "_flash_valid")):
+            raise ValueError("Flash training requires fresh batches without cached geometry")
         if self._pme_runtime is not None:
             result = self._pme_runtime(batch)
             self.last_predictions = self._pme_runtime.last_predictions
@@ -216,6 +247,11 @@ class TrainingRuntime:
                 prepared = dict(data, cell=data["cell"] @ data["scaling"])
             part.prepare(prepared)
             part.bind(data)
+        if self.graph is not None:
+            result = self.graph(data)
+            if result is not None:
+                loss, components, self.last_predictions = result
+                return loss, components
         if self.kernel is None:
             data["coordinate"] = data["coordinate"].detach().clone()
             if "scaling" in data:

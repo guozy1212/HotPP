@@ -100,7 +100,7 @@ DefaultPara = {
         },
     },
     "Train": {
-        "acceleration": {"mode": "none", "compileMode": "default", "longRange": False},
+        "acceleration": {"mode": "none", "compileMode": "default", "longRange": False, "cudaGraph": False},
         "maxEpoch": 10000,
         "maxStep": 1000000,
         "allowMissing": False,
