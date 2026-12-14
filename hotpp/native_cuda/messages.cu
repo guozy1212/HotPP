@@ -1,3 +1,4 @@
+#include <type_traits>
 // Frozen rank-0/1/2 messages. Channel is the innermost index everywhere.
 // Forward and reverse read the current CSR and distance directly. Neither
 // an edge-by-channel workspace nor a saved angular product is needed.
@@ -437,6 +438,8 @@ void dispatch(Geometry g, Radial r, int kind, Input x, Input dy, Output out,
     if constexpr (C==64 && Shared) {
         if (kind!=Body) {
             if(g.e<16*g.n) endpoints::launch<1>(g,r,kind,x,dy,out,stream,reverse);
+            // At low atom counts, divide each dense row among more warps.
+            else if(g.n<=256) endpoints::launch<8>(g,r,kind,x,dy,out,stream,reverse);
             else endpoints::launch<4>(g,r,kind,x,dy,out,stream,reverse);
             return;
         }

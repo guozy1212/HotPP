@@ -16,6 +16,40 @@ from .fused_radial_inline import inline_factors, validate_inline
 
 
 @triton.jit
+def _end_scatter(X, V, T, D, TABLE, U, I, PTR, ORDER, OUT, N, E,
+                 C: tl.constexpr, ORIGIN: tl.constexpr, SCALE: tl.constexpr,
+                 CUT: tl.constexpr, POWER: tl.constexpr, START: tl.constexpr,
+                 PARTS: tl.constexpr):
+    # The last layer contracts a full, generally asymmetric rank-two feature.
+    # Read it once per source, send only the three scalars to each center.
+    j = tl.program_id(0) // PARTS
+    part = tl.program_id(0) % PARTS
+    c = tl.arange(0, C)
+    s = tl.load(X + j*C + c)
+    vx = tl.load(V + j*3*C + c)
+    vy = tl.load(V + (j*3+1)*C + c)
+    vz = tl.load(V + (j*3+2)*C + c)
+    a = T + j*9*C + c
+    xx, yy, zz = tl.load(a), tl.load(a+4*C), tl.load(a+8*C)
+    xy = tl.load(a+C) + tl.load(a+3*C)
+    xz = tl.load(a+2*C) + tl.load(a+6*C)
+    yz = tl.load(a+5*C) + tl.load(a+7*C)
+    begin = tl.maximum(tl.load(PTR+j), 0)
+    end = tl.minimum(tl.load(PTR+j+1), E)
+    for k in tl.range(begin+part, end, PARTS, num_stages=1):
+        e = tl.minimum(tl.maximum(tl.load(ORDER+k), 0), E-1)
+        i = tl.minimum(tl.maximum(tl.load(I+e), 0), N-1)
+        x, y, z = tl.load(U+3*e), tl.load(U+3*e+1), tl.load(U+3*e+2)
+        f, g, h, _, _, _ = inline_factors(D, TABLE, e, c, C, ORIGIN, SCALE, CUT, POWER, START, False)
+        v = vx*x + vy*y + vz*z
+        q = xx*x*x + yy*y*y + zz*z*z + xy*x*y + xz*x*z + yz*y*z
+        dst = OUT + i*3*C + c
+        tl.atomic_add(dst, s*f, sem="relaxed")
+        tl.atomic_add(dst+C, v*g, sem="relaxed")
+        tl.atomic_add(dst+2*C, q*h, sem="relaxed")
+
+
+@triton.jit
 def _endpoint_forward(X, V, T, F0, F1, F2, U, J, PTR, ORDER, A, B, D,
                       N, E, C: tl.constexpr, START: tl.constexpr,
                       ORIGIN: tl.constexpr = 0, SCALE: tl.constexpr = 0,
@@ -93,6 +127,11 @@ def _endpoint_forward(X, V, T, F0, F1, F2, U, J, PTR, ORDER, A, B, D,
 
 
 @triton.jit
+def _sum4(a,b,c,d,e,f,g,h):
+    return a+e,b+f,c+g,d+h
+
+
+@triton.jit
 def _endpoint_backward(X,V,T,F0,F1,F2,U,I,PTR,ORDER,A,B,D,DX,DV,DT,DF0,DF1,DF2,DU,
                        N, E, C: tl.constexpr, START: tl.constexpr,
                        ORIGIN: tl.constexpr = 0, SCALE: tl.constexpr = 0,
@@ -150,16 +189,24 @@ def _endpoint_backward(X,V,T,F0,F1,F2,U,I,PTR,ORDER,A,B,D,DX,DV,DT,DF0,DF1,DF2,D
         q = txx*x*x + tyy*y*y + tzz*z*z + txy*x*y + txz*x*z + tyz*y*z
         ds += r * a
         if ORIGIN:
-            tl.store(DF0 + e, tl.sum(dr*a*s + df*b*p + dg*d*q, 0))
+            radial = dr*a*s + df*b*p + dg*d*q
         else:
             tl.store(DF0 + e*C + c, a*s)
             tl.store(DF1 + e*C + c, b*p)
             tl.store(DF2 + e*C + c, d*q)
         vf = b*f
         tg = d*g
-        tl.store(DU + e*3, tl.sum(vf*vx + tg*(2*txx*x + txy*y + txz*z), 0))
-        tl.store(DU + e*3+1, tl.sum(vf*vy + tg*(2*tyy*y + txy*x + tyz*z), 0))
-        tl.store(DU + e*3+2, tl.sum(vf*vz + tg*(2*tzz*z + txz*x + tyz*y), 0))
+        ux = vf*vx + tg*(2*txx*x + txy*y + txz*z)
+        uy = vf*vy + tg*(2*tyy*y + txy*x + tyz*z)
+        uz = vf*vz + tg*(2*tzz*z + txz*x + tyz*y)
+        if ORIGIN:
+            dd, du0, du1, du2 = tl.reduce((radial, ux, uy, uz), 0, _sum4)
+            tl.store(DF0 + e, dd)
+        else:
+            du0, du1, du2 = tl.sum(ux, 0), tl.sum(uy, 0), tl.sum(uz, 0)
+        tl.store(DU + e*3, du0)
+        tl.store(DU + e*3+1, du1)
+        tl.store(DU + e*3+2, du2)
         if START:
             ds += f*p + g*q
         else:
@@ -280,6 +327,13 @@ def _table(x: Tensor, v: Tensor, t: Tensor, dist: Tensor, u: Tensor, table: Tens
     validate_inline(dist,table,scale,cutoff,power,smooth,i.numel(),c,x.device)
     out = tuple(x.new_empty(shape) for shape in _output_shapes(n, c, start))
     with torch.cuda.device(x.device):
+        if not start and c == 64 and i.numel() >= n*16:
+            parts = 4 if n < 512 else 2
+            out[0].zero_()
+            _end_scatter[(n*parts,)](x, v, t, dist, table, u, i, jp, jo, out[0], n, i.numel(),
+                                      c, table.shape[0]-1, scale, cutoff, power, smooth, parts,
+                                      num_warps=2, num_stages=1)
+            return out
         _endpoint_forward[(n,)](x,v,t,dist,table,None,u,j,ip,io,*out,n,i.numel(),c,start,
                                  table.shape[0]-1,scale,cutoff,power,smooth,
                                  num_warps=max(1, c//32), num_stages=1)
@@ -299,6 +353,11 @@ def _frozen_embedding_vjp(X, DIST, U, TABLE, A, B, H, I, J, DD, DU,
     # The initial embedding depends only on atom types, never on positions.
     # With no source gradient to sum, edge programs can run independently.
     e = tl.program_id(0)
+    if tl.load(DIST + e) >= CUT:
+        tl.store(DD + e, 0.)
+        for k in tl.static_range(3):
+            tl.store(DU + 3*e + k, 0.)
+        return
     c = tl.arange(0, C)
     i = tl.minimum(tl.maximum(tl.load(I + e), 0), N-1)
     j = tl.minimum(tl.maximum(tl.load(J + e), 0), N-1)
@@ -371,7 +430,7 @@ def _table_vjp(x: Tensor,v: Tensor,t: Tensor,dist: Tensor,u: Tensor,table: Tenso
     grads = (a.contiguous(), b.contiguous(), d.contiguous())
     _validate(x,v,t,None,None,None,u,i,j,ip,io,jp,jo,start,*grads,inline=True)
     validate_inline(dist,table,scale,cutoff,power,smooth,i.numel(),c,x.device)
-    out = tuple(torch.empty_like(q) for q in (x,v,t,dist,u))
+    out = tuple(torch.empty_like(q) for q in (x,v,t)) + (torch.zeros_like(dist), torch.zeros_like(u))
     with torch.cuda.device(x.device):
         _endpoint_backward[(n,)](x,v,t,dist,table,None,u,i,jp,jo,*grads,*out[:4],None,None,out[4],
                                   n,i.numel(),c,start,table.shape[0]-1,scale,cutoff,power,smooth,

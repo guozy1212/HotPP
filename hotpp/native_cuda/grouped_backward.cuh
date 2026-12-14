@@ -92,7 +92,8 @@ __global__ void grouped_vjp(Geometry g,Radial r,LayerData p) {
         const Features x=read_x<Body,C>(p.x,j,c);
         Features dx={};
         bool touched=false;
-        #pragma unroll 1
+        // Expose the next member load without replicating an entire group.
+        #pragma unroll 2
         for(int step=0;step<size;++step) {
             const int2 member=__ldg(g.members+start+step);
             const int i=member.x, e=member.y;

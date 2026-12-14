@@ -6,15 +6,16 @@
 namespace {
 namespace grouped_forward {
 using namespace dense_forward;
-constexpr int W=4, Centers=4;
+constexpr int W=4;
 struct Data {
     Input x, wt, bias;
     Output z,state;
     const float *vw,*vb,*tw,*tb;
 };
 struct alignas(16) Row { float v[46][C]; };
-static_assert(sizeof(Row)*Centers==47104);
+static_assert(sizeof(Row)*4==47104);
 
+template<bool Prefetch>
 __device__ __forceinline__ void accumulate_row(const Geometry& g,const Radial& r,
                                                Input x,int i,Row& dst) {
     const int c=threadIdx.x%C, lane=c%32;
@@ -23,10 +24,25 @@ __device__ __forceinline__ void accumulate_row(const Geometry& g,const Radial& r
     for(int base=first;base<end;base+=32) {
         const Edge strip=read_edge(g,r,base+lane,end);
         const int count=min(32,end-base);
-        #pragma unroll 1
-        for(int k=0;k<count;k++) {
-            const auto m=broadcast(strip,k);
-            if(m.source>=0) accumulate(v,m,read_values(x,r,c,m));
+        if constexpr(Prefetch) {
+            auto m=broadcast(strip,0);
+            Values h{};
+            if(m.source>=0) h=read_values(x,r,c,m);
+            #pragma unroll 1
+            for(int k=1;k<count;k++) {
+                const auto next=broadcast(strip,k);
+                Values next_h{};
+                if(next.source>=0) next_h=read_values(x,r,c,next);
+                if(m.source>=0) accumulate(v,m,h);
+                m=next; h=next_h;
+            }
+            if(m.source>=0) accumulate(v,m,h);
+        } else {
+            #pragma unroll 1
+            for(int k=0;k<count;k++) {
+                const auto m=broadcast(strip,k);
+                if(m.source>=0) accumulate(v,m,read_values(x,r,c,m));
+            }
         }
     }
     #pragma unroll
@@ -187,13 +203,13 @@ __device__ __forceinline__ void channels(const Row& m,const Next& next,int i,
     }
 }
 
-template<bool Cross>
+template<bool Cross,int Centers,bool Prefetch>
 __global__ void body(Geometry g,Radial r,Data d,Next next) {
     constexpr int Atoms=Centers;
     __shared__ Row rows[Atoms];
     const int atom=threadIdx.x/C,c=threadIdx.x%C,i=blockIdx.x*Atoms+atom;
     const int slot=(c%32)/8,col=(c/32*8+c%8)*4;
-    if(i<g.n) accumulate_row(g,r,d.x,i,rows[atom]);
+    if(i<g.n) accumulate_row<Prefetch>(g,r,d.x,i,rows[atom]);
     __syncthreads();
     Activated v;
     if(i<g.n) v=project(rows[atom],d,i,c,col,slot,!Cross || !next.end);
@@ -258,9 +274,18 @@ bool grouped_message_forward(const Geometry& g,const Radial& r,const Layer& laye
         next.x={nextx[0],nextx[1],nextx[2]};
         next.end=end;
     }
-    const int blocks=(g.n-1)/Centers+1;
-    if(cross) grouped_forward::body<true><<<blocks,Centers*64,0,stream>>>(g,r,d,next);
-    else grouped_forward::body<false><<<blocks,Centers*64,0,stream>>>(g,r,d,next);
+    auto run=[&](auto count,auto prefetch) {
+        constexpr int Centers=decltype(count)::value;
+        constexpr bool pf=decltype(prefetch)::value;
+        const int blocks=(g.n-1)/Centers+1;
+        if(cross) grouped_forward::body<true,Centers,pf><<<blocks,Centers*64,0,stream>>>(g,r,d,next);
+        else grouped_forward::body<false,Centers,pf><<<blocks,Centers*64,0,stream>>>(g,r,d,next);
+    };
+    // A small dense graph cannot fill the GPU with four centers per block.
+    // Overlap the next feature and coefficient loads only when there are
+    // too few blocks to hide latency. Larger graphs keep the lighter loop.
+    if(g.n<=256 && g.e>=16*g.n) run(std::integral_constant<int,1>{},std::true_type{});
+    else run(std::integral_constant<int,4>{},std::false_type{});
     prepared=cross;
     const auto status=cudaPeekAtLastError();
     if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));

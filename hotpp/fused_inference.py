@@ -85,8 +85,18 @@ class _FusedNode(nn.Module):
 
     def forward(self, node_info, edge_info, batch_data):
         _, d, u = find_distances(batch_data)
-        x = [layer(node_info[k].movedim(1, -1)).contiguous()
-             for k, layer in enumerate(self.channels)]
+        x = []
+        for k, layer in enumerate(self.channels):
+            h = node_info[k].movedim(1, -1)
+            if (k and self.kind == "body" and self.gate and self.inline
+                    and isinstance(layer, _ChannelMap) and layer.matrix.packed
+                    and h.is_cuda and h.is_contiguous() and h.shape[-1] == 64
+                    and h.numel() >= 4096*64):
+                value, skip = layer.matrix.with_residual(h.view(-1, 64))
+                x.append(value.view_as(h))
+                node_info[k] = skip.view_as(h).movedim(-1, 1)
+            else:
+                x.append(layer(h).contiguous())
         topo = batch_data["_fused_csr"]
         if self.inline:
             radial = self.table
@@ -163,4 +173,6 @@ def prepare_fused(main, table=False, compensated=False):
     if not selected:
         raise ValueError("No compatible rank-0/1/2 blocks. Use backend='fast' for this model.")
     main._fused_topology = True
+    if table == "inline" and len(selected) == len(main.en_equivalent_blocks):
+        main._inline_cutoff = max(b.node_block.table.cutoff for b in main.en_equivalent_blocks)
     return tuple(selected)

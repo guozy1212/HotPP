@@ -100,10 +100,7 @@ __global__ void histogram(Geometry g, Frame f, Radial grid, Geometry64 wide, con
     assert(src >= 0 && src < g.n && dst >= 0 && dst < g.n);
     const int i=src, j=dst;
     const int ri=rank ? rank[i] : i, rj=rank ? rank[j] : j;
-    g.i[e]=ri;
-    g.j[e]=rj;
-    reinterpret_cast<int2*>(g.grad)[e] =
-        make_int2(atomicAdd(g.ip+ri,1), atomicAdd(g.jp+rj,1));
+
     float3 dr;
     if constexpr(Wide) {
         dr=transform(displacement(wide,i,j,e),f.scaling);
@@ -116,6 +113,16 @@ __global__ void histogram(Geometry g, Frame f, Radial grid, Geometry64 wide, con
     const float x=dr.x, y=dr.y, z=dr.z;
     const float r=sqrtf(x*x+y*y+z*z);
     assert(r>0.f && isfinite(r));
+    // The shared table contract guarantees the same strict cutoff in every
+    // layer. Omit inactive slots from both CSR views and the final chain.
+    // Keep endpoint validation and the displacement check even for padding.
+    if constexpr(Shared) {
+        if(r>=grid.cutoff) { g.i[e]=-1; return; }
+    }
+    g.i[e]=ri;
+    g.j[e]=rj;
+    reinterpret_cast<int2*>(g.grad)[e] =
+        make_int2(atomicAdd(g.ip+ri,1), atomicAdd(g.jp+rj,1));
     g.du[e]=make_float4(x/r,y/r,z/r,r);
     if constexpr (Shared) {
         if(r < grid.cutoff) {
@@ -689,7 +696,9 @@ static const char *prepare_impl(const Potential* p, const Frame* f, int n, int e
         }
         // Graph shape chooses a schedule. Occupancy and grouping are rebuilt
         // on-device for every frame, even if the edge capacity is unchanged.
-        run.grouped=run.compact && run.derivatives && n>Launch::chunk && e>=24*n;
+        // Reusing source features in groups of eight also pays off below
+        // the projection tile size for dense graphs with enough centers.
+        run.grouped=run.compact && run.derivatives && n>=768 && e>=24*n;
         run.matrices.collect(*p,run.derivatives);
         *bytes=run.layout(nullptr,n,e,p->width,p->count);
         check(cudaMalloc(&engine->workspace,*bytes));

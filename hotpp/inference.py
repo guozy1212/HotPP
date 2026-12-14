@@ -119,10 +119,15 @@ class _InferenceMiaoNet(MiaoNet):
         if getattr(self, "_fused_topology", False):
             # Build inside capture, once per step, even when only the identities
             # of neighbors change. The graph owns a fresh dictionary each call.
-            from .fused_topology import build_topology
-            batch_data["_fused_csr"] = build_topology(
-                batch_data["idx_i"], batch_data["idx_j"], batch_data["coordinate"].shape[0]
-            )
+            from .fused_topology import _inline_topology, build_topology
+            i, j = batch_data["idx_i"], batch_data["idx_j"]
+            n = batch_data["coordinate"].shape[0]
+            cutoff = getattr(self, "_inline_cutoff", None)
+            if cutoff is not None and i.is_cuda and i.numel():
+                dist = find_distances(batch_data)[1]
+                batch_data["_fused_csr"] = _inline_topology(i, j, n, dist.detach(), cutoff)
+            else:
+                batch_data["_fused_csr"] = build_topology(i, j, n)
         nodes = {0: self.embedding_layer(batch_data=batch_data)}
         edges = torch.jit.annotate(Dict[int, torch.Tensor], {})
         return nodes, edges

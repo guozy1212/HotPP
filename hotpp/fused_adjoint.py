@@ -44,8 +44,9 @@ if triton is not None:
     def _adjoint(X0, X1, X2, D, U, TABLE, J, IP, IO, G0, G1, G2,
                  DX0, DX1, DX2, DD, DU, N, E, C: tl.constexpr,
                  ORIGIN: tl.constexpr, SCALE: tl.constexpr, CUT: tl.constexpr,
-                 POWER: tl.constexpr, START: tl.constexpr):
-        i = tl.program_id(0)
+                 POWER: tl.constexpr, START: tl.constexpr, PARTS: tl.constexpr):
+        i = tl.program_id(0) // PARTS
+        part = tl.program_id(0) % PARTS
         c = tl.arange(0, C)
         begin = tl.maximum(tl.load(IP + i), 0)
         end = tl.minimum(tl.load(IP + i + 1), E)
@@ -74,10 +75,10 @@ if triton is not None:
         r00, r11, r22 = 2*r00, 2*r11, 2*r22
         r01, r02, r12 = r01+r10, r02+r20, r12+r21
 
-        pos = begin
+        pos = begin + part
         while pos < end:
             e = tl.minimum(tl.maximum(tl.load(IO + pos), 0), E-1)
-            pos += 1
+            pos += PARTS
             j = tl.minimum(tl.maximum(tl.load(J + e), 0), N-1)
             distance = tl.load(D + e)
             if (distance >= 0.) & (distance < CUT):
@@ -164,6 +165,9 @@ def launch(x0, x1, x2, d, u, table, scale, cutoff, power, start,
         t.zero_()
     if not i.numel():
         return
-    _adjoint[(n,)](x0, x1, x2, d, u, table, j, ip, io, *grads, *outputs,
-                   n, i.numel(), c, table.shape[0]-1, scale, cutoff, power, start,
+    # Each row partition owns disjoint edges. Feature adjoints remain
+    # atomic across the centers and partitions sharing the same source.
+    parts = 4 if n < 256 and i.numel() >= 16*n else (2 if n >= 4096 else 1)
+    _adjoint[(n*parts,)](x0, x1, x2, d, u, table, j, ip, io, *grads, *outputs,
+                   n, i.numel(), c, table.shape[0]-1, scale, cutoff, power, start, parts,
                    num_warps=max(1, c // 32), num_stages=1)
