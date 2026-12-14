@@ -38,7 +38,7 @@ _mm = None
 _interpret = os.getenv("TRITON_INTERPRET") == "1"
 if triton is not None and hasattr(torch.library, "custom_op"):
     @triton.jit
-    def _projection(X, WH, WL, WS, BIAS, Y, M, K: tl.constexpr, N: tl.constexpr,
+    def _projection(X, WH, WL, WS, BIAS, RESIDUAL, Y, M, K: tl.constexpr, N: tl.constexpr,
                     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
         rows = tl.program_id(0) * BM + tl.arange(0, BM)
         cols = tl.program_id(1) * BN + tl.arange(0, BN)
@@ -67,12 +67,12 @@ if triton is not None and hasattr(torch.library, "custom_op"):
             acc += (part * ws[None, :]) * inverse[:, None]
         if BIAS is not None:
             acc += tl.load(BIAS + cols)[None, :]
+        if RESIDUAL is not None:
+            acc += tl.load(RESIDUAL + rows[:, None]*N + cols[None, :], rows[:, None] < M, 0.)
         tl.store(Y + rows[:, None]*N + cols[None, :], acc, rows[:, None] < M)
 
 
-    @torch.library.custom_op("hotpp::compensated_linear", mutates_args=())
-    def _mm(x: Tensor, high: Tensor, low: Tensor, inverse: Tensor,
-            ht: Tensor, lt: Tensor, it: Tensor, bias: Optional[Tensor]) -> Tensor:
+    def _run(x, high, low, inverse, bias, residual=None):
         m, k = x.shape
         n = high.shape[0]
         if (m < 1 or max(m*k, m*n) >= 2**31 or k not in _WIDTHS or n not in _WIDTHS
@@ -84,6 +84,9 @@ if triton is not None and hasattr(torch.library, "custom_op"):
             if w is not None and (w.shape != shape or w.dtype != dtype or not w.is_contiguous()
                                   or w.device != x.device):
                 raise ValueError("Invalid packed projection weight or bias")
+        if residual is not None and (residual.shape != (m,n) or residual.dtype != x.dtype
+                                     or residual.device != x.device or not residual.is_contiguous()):
+            raise ValueError("Expected a contiguous FP32 residual")
         y = x.new_empty((m, n))
         # K-heavy forward products and the transposed input VJP have very
         # different reuse. Bound the accumulator tile to avoid register spills.
@@ -94,10 +97,39 @@ if triton is not None and hasattr(torch.library, "custom_op"):
             bn, bk, warps = 128, 64, 8
         with torch.cuda.device(x.device) if x.is_cuda else nullcontext():
             _projection[(triton.cdiv(m, bm), n//bn)](
-                x, high, low, inverse, bias, y, m, k, n, bm, bn, bk,
+                x, high, low, inverse, bias, residual, y, m, k, n, bm, bn, bk,
                 num_warps=warps, num_stages=1,
             )
         return y
+
+
+    @torch.library.custom_op("hotpp::compensated_linear", mutates_args=())
+    def _mm(x: Tensor, high: Tensor, low: Tensor, inverse: Tensor,
+            ht: Tensor, lt: Tensor, it: Tensor, bias: Optional[Tensor]) -> Tensor:
+        return _run(x, high, low, inverse, bias)
+
+
+    @torch.library.custom_op("hotpp::compensated_residual_vjp", mutates_args=())
+    def _with_skip(grad: Tensor, ht: Tensor, lt: Tensor, it: Tensor, skip: Tensor) -> Tensor:
+        return _run(grad, ht, lt, it, None, skip)
+
+
+    @_with_skip.register_fake
+    def _fake_with_skip(grad, ht, lt, it, skip):
+        return torch.empty_like(skip)
+
+
+    class _ResidualChannel(torch.autograd.Function):
+        """Keep the skip branch inside the VJP of the frozen channel transform."""
+        @staticmethod
+        def forward(ctx, x, high, low, inverse, ht, lt, it, bias):
+            ctx.save_for_backward(ht, lt, it)
+            return _mm(x, high, low, inverse, ht, lt, it, bias), x
+
+        @staticmethod
+        def backward(ctx, grad, skip):
+            dx = _with_skip(grad.contiguous(), *ctx.saved_tensors, skip.contiguous())
+            return (dx,) + (None,) * 7
 
 
     @_mm.register_fake
@@ -149,6 +181,10 @@ class _FrozenLinear(nn.Module):
             for name, value in zip(("high", "low", "inverse"), factors):
                 self.register_buffer(name + suffix, value)
         self.packed = True
+
+    def with_residual(self, x):
+        return _ResidualChannel.apply(x, self.high, self.low, self.inverse,
+                                      self.high_t, self.low_t, self.inverse_t, self.bias)
 
     def forward(self, x):
         if (x.ndim != 2 or x.shape[1] != self.weight.shape[1] or not x.is_contiguous()

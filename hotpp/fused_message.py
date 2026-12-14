@@ -585,7 +585,8 @@ if is_available():
         n, c = x0.shape
         if i.numel() == 0:
             return tuple(torch.zeros_like(t) for t in (x0, x1, x2, d, u))
-        out = tuple(torch.empty_like(t) for t in (x0, x1, x2, d, u))
+        # The compact CSR skips out-of-cutoff edges, including stale graph slots.
+        out = tuple(torch.empty_like(t) for t in (x0, x1, x2)) + (torch.zeros_like(d), torch.zeros_like(u))
         with torch.cuda.device(x0.device):
             if _center_adjoint(n, i.numel(), c):
                 from .fused_adjoint import launch
@@ -632,4 +633,4 @@ def _forward_schedule(n, capacity, c):
 
 def _center_adjoint(n, capacity, c):
     # At high degrees, load the larger adjoints once per center.
-    return c == 64 and n >= 512 and capacity >= 16*n
+    return c == 64 and n >= 64 and capacity >= 16*n
