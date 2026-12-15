@@ -11,10 +11,9 @@ struct Geometry {
     int *i, *j, *ip, *io, *jp, *jo;
     float4 *du, *grad;
     RadialPoint *points;
-    // Ranges of edges with a common neighbor within each center tile.
-    // The low bits hold length-1, the rest hold the internal neighbor ID.
-    static constexpr int centers=8, segment_bits=10;
-    static constexpr int segment=1<<segment_bits;
+    // Preserve the v1 descriptor layout for low-level callers. Grouped VJPs
+    // now borrow jo after the terminal layer has consumed the reverse CSR.
+    static constexpr int centers=8, segment_bits=10, segment=1<<segment_bits;
     int2 *ranges=nullptr, *members=nullptr;
     int *groups=nullptr;
 };

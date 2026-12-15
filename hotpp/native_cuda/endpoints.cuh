@@ -12,7 +12,7 @@ struct Edge {
 };
 // Every lane loads its own descriptor and knot from the current layer.
 // An edge outside the cutoff still has an ID: End must zero its old grad.
-template<bool BySource>
+template<bool BySource,int Width=C>
 __device__ __forceinline__ Edge load(const Geometry& g,const Radial& r,int pos,int stop) {
     Edge a={};
     a.e=-1;
@@ -27,7 +27,7 @@ __device__ __forceinline__ Edge load(const Geometry& g,const Radial& r,int pos,i
                 const float d=u.w*r.scale;
                 const int left=min(int(d),r.origin-1);
                 const RadialPoint p=g.points[e];
-                a={e,j,left*(3*C),u.x,u.y,u.z,d-left,p.value,p.slope};
+                a={e,j,left*(3*Width),u.x,u.y,u.z,d-left,p.value,p.slope};
             }
         }
     }
@@ -45,9 +45,9 @@ __device__ __forceinline__ Edge broadcast(Edge a,int k) {
     a.slope=__shfl_sync(full,a.slope,k);
     return a;
 }
-template<bool Grad>
+template<bool Grad,int Width=C>
 __device__ __forceinline__ Factors factors(const Radial& r,Edge a,int c) {
-    return cubic<C,Grad>(r,reinterpret_cast<const float4*>(r.table)+a.off,c,a.t,
+    return cubic<Width,Grad>(r,reinterpret_cast<const float4*>(r.table)+a.off,c,a.t,
                          RadialPoint{a.env,a.slope});
 }
 
@@ -57,8 +57,9 @@ __device__ __forceinline__ Factors factors(const Radial& r,Edge a,int c) {
 struct Pairing {
     float s,v[3],xx,xy,xz,yy,yz,zz;
 };
+template<int Width=C>
 __device__ __forceinline__ Pairing read(Input h,int row,int c) {
-    const Features a=read_x<End,C>(h,row,c);
+    const Features a=read_x<End,Width>(h,row,c);
     return {a.s,{a.v[0],a.v[1],a.v[2]},
             2.f*a.t[0][0],a.t[0][1]+a.t[1][0],a.t[0][2]+a.t[2][0],
             2.f*a.t[1][1],a.t[1][2]+a.t[2][1],2.f*a.t[2][2]};
@@ -81,14 +82,15 @@ __device__ __forceinline__ void moment(float *v,float a,float b,float d,const fl
         for(int l=k;l<3;l++) v[dense_forward::upper(k,l)-9]+=z*u[l];
     }
 }
+template<int Width=C>
 __device__ __forceinline__ void write(Output out,int i,int c,const float *v) {
-    const size_t off=size_t(i)*C;
+    const size_t off=size_t(i)*Width;
     out.s[off+c]=v[0];
     #pragma unroll
     for(int k=0;k<3;k++) {
-        out.v[off*3+k*C+c]=v[1+k];
+        out.v[off*3+k*Width+c]=v[1+k];
         #pragma unroll
-        for(int l=0;l<3;l++) out.t[off*9+(3*k+l)*C+c]=v[dense_forward::upper(k,l)-9];
+        for(int l=0;l<3;l++) out.t[off*9+(3*k+l)*Width+c]=v[dense_forward::upper(k,l)-9];
     }
 }
 
@@ -145,15 +147,15 @@ __global__ void forward_edges(Geometry g,Radial r,Input x,Output y) {
 // Both endpoint VJPs pair a scalar, a vector and a quadratic form with
 // the three radial functions. The fixed row is the feature source (End)
 // or the center with incoming output derivatives (Start).
-template<bool Last>
+template<bool Last,int Width=C>
 __device__ __forceinline__ float4 pull(const Pairing& h,Input remote,Edge m,
                                        const Radial& r,int c,float *dx) {
-    const size_t off=size_t(m.other)*C;
+    const size_t off=size_t(m.other)*Width;
     const float *base=remote.s+(Last?3*off:off)+c;
     const float a=__ldg(base);
-    const float b=Last?__ldg(base+C):a;
-    const float d=Last?__ldg(base+2*C):a;
-    const auto f=factors<true>(r,m,c);
+    const float b=Last?__ldg(base+Width):a;
+    const float d=Last?__ldg(base+2*Width):a;
+    const auto f=factors<true,Width>(r,m,c);
     const float u[3]={m.x,m.y,m.z};
     float q[3];
     mul(h,u,q);

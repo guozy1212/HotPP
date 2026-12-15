@@ -92,7 +92,7 @@ def profile(run):
 
 
 def compare(model, inputs, routes, windows, seconds, with_profile=False, *,
-            virial=False, stress=False):
+            virial=False, stress=False, native_workspace_bytes=None):
     """All routes use identical GPU batch values. No copying results inside timed windows."""
     import torch
     from hotpp.inference import PreparedInference
@@ -138,7 +138,9 @@ def compare(model, inputs, routes, windows, seconds, with_profile=False, *,
         runtime = PreparedInference(m, backend=backend, properties=props,
                                     capacity_multiple=1, capacity_factor=1.,
                                     radial_table=False if route == "fast" else "inline",
-                                    compensated=route in ("flash","native_compensated"))
+                                    compensated=route in ("flash","native_compensated"),
+                                    workspace_limit_bytes=(native_workspace_bytes
+                                                           if backend == "native_cuda" else None))
         if runtime.backend != backend:
             raise RuntimeError("Wrong runtime")
         runtimes[route] = runtime
@@ -181,6 +183,9 @@ def compare(model, inputs, routes, windows, seconds, with_profile=False, *,
         if native:
             rec["library_sha256"]=digest(Path(native._lib._name))
             rec["packed_weight_pairs"]=native._weights.packed
+            rec["workspace_limit_bytes"] = native.workspace_limit_bytes
+            rec["full_workspace_bytes"] = native.full_workspace_bytes
+            rec["retained_layers"] = native.retained_layers
         result["routes"][name] = rec
         print(name, "ready", round(trial,4), "ms", flush=True)
 
@@ -226,11 +231,16 @@ def main():
     parser.add_argument("--seconds",type=float,default=.6)
     parser.add_argument("--virial", action="store_true", help="Time energy, forces and virial together")
     parser.add_argument("--stress", action="store_true", help="Also return stress and check its sign and volume against virial (implies --virial)")
+    parser.add_argument("--native-workspace-mib", type=int,
+                        help="Cap each native CUDA workspace in MiB, excluding model and I/O")
     parser.add_argument("--profile",action="store_true")
     args = parser.parse_args()
     if (len(args.routes)!=len(set(args.routes)) or "flash" not in args.routes or
             args.windows<2 or args.windows%2 or min(args.repeat)<1 or not 0<args.seconds<math.inf):
         parser.error("Use distinct routes including flash, positive repeat factors and an even window count")
+    if args.native_workspace_mib is not None and (
+            args.native_workspace_mib < 1 or not {"native_cuda", "native_compensated"}.intersection(args.routes)):
+        parser.error("--native-workspace-mib needs a positive size and a native route")
     output = args.output.resolve()
     if output.exists():
         raise FileExistsError(output)
@@ -245,7 +255,9 @@ def main():
     model = torch.load(args.model,map_location="cpu",weights_only=False)
     data = batch(atoms,float(model.cutoff),with_volume=args.stress)
     result = compare(model,data,args.routes,args.windows,args.seconds,args.profile,
-                     virial=args.virial,stress=args.stress)
+                     virial=args.virial,stress=args.stress,
+                     native_workspace_bytes=(None if args.native_workspace_mib is None
+                                             else args.native_workspace_mib * 1024**2))
     root = Path(hotpp.__file__).resolve().parent
     result["source"] = {str(p.relative_to(root)):digest(p) for p in root.rglob("*")
                         if p.suffix in (".py",".cu",".cuh",".h",".cpp")}

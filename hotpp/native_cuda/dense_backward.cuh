@@ -145,21 +145,24 @@ struct LayerData {
 };
 // Vectorize the four broadcasts of the adjoints without changing any
 // accumulations or assumptions about symmetry. One row: 13 x C FP32.
-struct alignas(16) GateGrad {
-    float4 sv[C],lo[C],hi[C];
-    float last[C];
+template<int Width>
+struct alignas(16) GateAdjoint {
+    float4 sv[Width],lo[Width],hi[Width];
+    float last[Width];
 };
 
-template<int D>
+using GateGrad=GateAdjoint<C>;
+
+template<int D,int Width>
 __device__ __forceinline__ void gate_grad(const float* z, const float* incoming,
                                        const float* weights, const float* bias,
                                        int i, int c, float* out) {
-    const int base = (i*D)*C+c;
+    const int base = (i*D)*Width+c;
     float values[D], grads[D], norm=0.f, dot=0.f;
     #pragma unroll
     for(int a=0;a<D;++a) {
-        values[a]=z[base+a*C];
-        grads[a]=incoming[base+a*C];
+        values[a]=z[base+a*Width];
+        grads[a]=incoming[base+a*Width];
         norm += values[a]*values[a];
         dot += grads[a]*values[a];
     }
@@ -171,13 +174,14 @@ __device__ __forceinline__ void gate_grad(const float* z, const float* incoming,
         out[a]=gate*grads[a]+scale*values[a];
 }
 
-__device__ __forceinline__ void activation_grad(const LayerData& p, int i, int c, GateGrad& out) {
-    const int k=i*C+c;
+template<int Width>
+__device__ __forceinline__ void activation_grad(const LayerData& p, int i, int c, GateAdjoint<Width>& out) {
+    const int k=i*Width+c;
     const float value=p.z.s[k], s=1.f/(1.f+expf(-value));
     const float a=p.state.s[k]*(s*(1.f+value*(1.f-s)));
     float v[3],t[9];
-    gate_grad<3>(p.z.v,p.state.v,p.vw,p.vb,i,c,v);
-    gate_grad<9>(p.z.t,p.state.t,p.tw,p.tb,i,c,t);
+    gate_grad<3,Width>(p.z.v,p.state.v,p.vw,p.vb,i,c,v);
+    gate_grad<9,Width>(p.z.t,p.state.t,p.tw,p.tb,i,c,t);
     out.sv[c]=make_float4(a,v[0],v[1],v[2]);
     out.lo[c]=make_float4(t[0],t[1],t[2],t[3]);
     out.hi[c]=make_float4(t[4],t[5],t[6],t[7]);
@@ -186,22 +190,22 @@ __device__ __forceinline__ void activation_grad(const LayerData& p, int i, int c
 // G = dZ @ W. Each weight is used in exactly the original path order.
 // Compact plans store all paths for a (k,c) pair in one aligned vector.
 // The ordinary row-major view remains available for other plans.
-template<int Paths, bool Packed>
+template<int Paths, bool Packed, int Width>
 __device__ __forceinline__ float4 path_weights(const float* src,const float4* packed,
                                                int rank,int k,int c) {
-    if constexpr(Packed) return __ldg(packed+(rank*C+k)*C+c);
-    const float* row=src+k*Paths*C+c;
-    return make_float4(row[0],row[C],row[2*C],Paths==4?row[3*C]:0.f);
+    if constexpr(Packed) return __ldg(packed+(rank*Width+k)*Width+c);
+    const float* row=src+k*Paths*Width+c;
+    return make_float4(row[0],row[Width],row[2*Width],Paths==4?row[3*Width]:0.f);
 }
-template<bool Packed>
+template<bool Packed,int Width>
 __device__ __forceinline__ Adjoint project_impl(
-        const LayerData& p,const GateGrad& dz,int c) {
+        const LayerData& p,const GateAdjoint<Width>& dz,int c) {
     Adjoint g={};
     #pragma unroll 2
-    for(int k=0;k<C;++k) {
-        const float4 ws=path_weights<3,Packed>(p.weights.s,p.packed,0,k,c);
-        const float4 wv=path_weights<4,Packed>(p.weights.v,p.packed,1,k,c);
-        const float4 wt=path_weights<4,Packed>(p.weights.t,p.packed,2,k,c);
+    for(int k=0;k<Width;++k) {
+        const float4 ws=path_weights<3,Packed,Width>(p.weights.s,p.packed,0,k,c);
+        const float4 wv=path_weights<4,Packed,Width>(p.weights.v,p.packed,1,k,c);
+        const float4 wt=path_weights<4,Packed,Width>(p.weights.t,p.packed,2,k,c);
         const float4 sv=dz.sv[k],lo=dz.lo[k],hi=dz.hi[k];
         const float s=sv.x,vv[]={sv.y,sv.z,sv.w};
         const float mat[]={lo.x,lo.y,lo.z,lo.w,hi.x,hi.y,hi.z,hi.w,dz.last[k]};
@@ -377,10 +381,41 @@ __global__ void body_vjp(Geometry g,Radial r,LayerData data){
 }
 } // namespace
 
-bool dense_message_backward(const Geometry& g, const Radial& r, const Layer& layer,
+// Configure once, before capture. Eight rows fit the ordinary shared-memory
+// budget. Larger problems may opt in to a 92 KiB tile on suitable devices.
+int configure_body_groups(int width,int n,int capacity) {
+    using namespace dense;
+    if(n<(width==32 ? 4096 : 768) || capacity<18*n ||
+       capacity>=ColumnTile<8>::edge_limit) return 0;
+    if(n<(width==32 ? 65536 : 16384) || capacity>=ColumnTile<16>::edge_limit) return 8;
+    int device,bytes;
+    auto error=cudaGetDevice(&device);
+    if(error==cudaSuccess)
+        error=cudaDeviceGetAttribute(&bytes,cudaDevAttrMaxSharedMemoryPerBlockOptin,device);
+    if(error!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    constexpr int required=16*sizeof(SharedRow<64>);
+    if(bytes<required)return 8;
+    auto configure=[](auto kernel) {
+        return cudaFuncSetAttribute(kernel,cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    16*sizeof(SharedRow<64>));
+    };
+    if(width==64) error=configure(grouped_vjp<64,16>);
+    else {
+        error=configure(grouped_vjp<32,16,true>);
+        if(error==cudaSuccess) error=configure(grouped_vjp<32,16,false>);
+    }
+    if(error==cudaErrorInvalidValue || error==cudaErrorNotSupported) {
+        cudaGetLastError();
+        return 8;
+    }
+    if(error!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    return 16;
+}
+
+bool body64_backward(const Geometry& g, const Radial& r, const Layer& layer,
                   const float* const* x, const float* const* z,
                   const float* const* state, float* const* dx, cudaStream_t stream,
-                  const float4* packed) {
+                  const float4* packed,int group_size) {
     using namespace dense;
     if(g.c!=64 || (g.e<16*g.n && !g.points))return false;
     if(g.n<1 || g.e<0 || !r.table || r.origin<1 || r.scale<0 ||
@@ -405,14 +440,20 @@ bool dense_message_backward(const Geometry& g, const Radial& r, const Layer& lay
     for(int a=0,count=1;a<3;++a,count*=3)
         if(cudaMemsetAsync(dx[a],0,sizeof(float)*size_t(g.n)*C*count,stream)!=cudaSuccess)
             throw std::runtime_error("Cannot initialize dense feature adjoints");
-    if(g.ranges) {
-        constexpr int G=Geometry::centers;
-        const int blocks=2*((g.n-1)/G+1);
-        grouped_vjp<<<blocks,32*G,0,stream>>>(g,r,p);
-    } else if(g.e<16*g.n)body_vjp<true,true><<<g.n,C,0,stream>>>(g,r,p);
+    if(group_size==16)launch_group<C,16>(g,r,p,stream);
+    else if(group_size==8)launch_group<C,8>(g,r,p,stream);
+    else if(g.e<16*g.n)body_vjp<true,true><<<g.n,C,0,stream>>>(g,r,p);
     else if(g.points)pipelined_vjp<<<g.n,C,0,stream>>>(g,r,p);
     else body_vjp<false><<<g.n,C,0,stream>>>(g,r,p);
     const auto error=cudaPeekAtLastError();
     if(error!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(error));
     return true;
+}
+
+// A direct low-level caller has not handed over the reverse CSR for reuse.
+bool dense_message_backward(const Geometry& g, const Radial& r, const Layer& layer,
+                  const float* const* x, const float* const* z,
+                  const float* const* state, float* const* dx, cudaStream_t stream,
+                  const float4* packed) {
+    return body64_backward(g,r,layer,x,z,state,dx,stream,packed,0);
 }

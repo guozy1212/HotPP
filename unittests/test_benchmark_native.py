@@ -30,7 +30,12 @@ def test_virial_and_stress_error_units():
 def test_benchmark_virial_and_stress(request):
     before = torch.get_float32_matmul_precision()
     request.addfinalizer(lambda: torch.set_float32_matmul_precision(before))
-    report = compare(_model(64), batch(), ["flash", "native_cuda"], 2, .001, stress=True)
+    report = compare(_model(64), batch(), ["flash", "native_cuda"], 2, .001, stress=True,
+                     native_workspace_bytes=64 << 20)
+    native = report["routes"]["native_cuda"]
+    assert native["external_workspace"] == native["full_workspace_bytes"]
+    assert native["retained_layers"] == 0
+    assert native["external_workspace"] <= native["workspace_limit_bytes"] == 64 << 20
     assert report["properties"] == ["energy", "forces", "virial", "stress"]
     assert report["weights_unchanged"]
     for route in report["routes"].values():

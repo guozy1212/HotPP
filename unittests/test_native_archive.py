@@ -173,10 +173,10 @@ def test_cpp_archive_rejects_corruption(tmp_path):
 
 @pytest.mark.skipif(not _RUNNER or os.getenv("HOTPP_TEST_CUDA") != "1",
                     reason="set HOTPP_TEST_CUDA=1 and HOTPP_NATIVE_ARCHIVE_RUNNER")
-@pytest.mark.parametrize("compensated", [False, True])
+@pytest.mark.parametrize("width,compensated", [(32, False), (64, False), (64, True)])
 @pytest.mark.parametrize("wide", [False, True])
-def test_cpp_archive_replay_against_fp64(tmp_path, compensated, wide):
-    model = _model(64)
+def test_cpp_archive_replay_against_fp64(tmp_path, width, compensated, wide):
+    model = _model(width)
     frames = _frames()
     n = len(frames["left"]["atomic_number"])
     capacity = max(len(frame["idx_i"]) for frame in frames.values()) + 3

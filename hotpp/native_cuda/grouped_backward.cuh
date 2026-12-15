@@ -1,16 +1,17 @@
-// Included inside dense. Each block processes one half of the channels
-// for eight nearby centers. Each warp then owns one neighbor's edge range.
+// Included inside dense. Each warp handles 32 channels of a contiguous
+// strip of edges for nearby centers.
 #pragma once
 
+template<int Width>
 __device__ __forceinline__ void scatter_features(Output out,int j,int c,const Features& d) {
-    const size_t base=size_t(j)*C;
+    const size_t base=size_t(j)*Width;
     atomicAdd(out.s+base+c,d.s);
     #pragma unroll
     for(int k=0;k<3;++k) {
-        atomicAdd(out.v+3*base+k*C+c,d.v[k]);
+        atomicAdd(out.v+3*base+k*Width+c,d.v[k]);
         #pragma unroll
         for(int b=0;b<3;++b)
-            atomicAdd(out.t+9*base+(3*k+b)*C+c,d.t[k][b]);
+            atomicAdd(out.t+9*base+(3*k+b)*Width+c,d.t[k][b]);
     }
 }
 
@@ -53,59 +54,108 @@ struct alignas(16) SharedProjection {
     }
 };
 
+template<int Width>
 union alignas(16) SharedRow {
-    GateGrad dz;
+    GateAdjoint<Width> dz;
     SharedProjection projection;
 };
-static_assert(sizeof(SharedRow)==46*32*sizeof(float) && sizeof(SharedRow)*8<=48*1024);
+static_assert(sizeof(SharedRow<32>)==sizeof(SharedRow<64>));
+static_assert(sizeof(SharedRow<64>)==46*32*sizeof(float) && sizeof(SharedRow<64>)*8<=48*1024);
 
-__global__ void grouped_vjp(Geometry g,Radial r,LayerData p) {
-    constexpr int G=Geometry::centers;
-    __shared__ SharedRow row[G];
-    const int group=blockIdx.x>>1, first=group*G, last=min(first+G,g.n);
+template<int Width,int G>
+__device__ __forceinline__ void accumulate_groups(Geometry g,Radial r,LayerData p,SharedRow<Width>* row,int from,int to,int first,int last,int warp,int lane,int c) {
+    // build_columns places edges with the same source next to each other
+    // inside each hash segment. Split the flat member list evenly between
+    // warps. A run split at a warp or strip boundary is still safe because
+    // feature scatters are atomic. Each directed edge is visited once.
+    using Tile=ColumnTile<G>;
+    const int stride=(to-from+G-1)/G;
+    const int stop=min(to,from+(warp+1)*stride);
+    const auto* table=reinterpret_cast<const float4*>(r.table);
+    for(int base=from+warp*stride;base<stop;base+=32) {
+        const int live=min(stop-base,32);
+        int source=-1;
+        unsigned member=0;
+        float4 u={};
+        RadialPoint point={};
+        if(lane<live) {
+            member=__ldg(g.jo+base+lane);
+            const unsigned edge_id=member&(Tile::edge_limit-1);
+            if((member>>Tile::edge_bits)<unsigned(last-first) && edge_id<unsigned(g.e)) {
+                const float4 v=__ldg(g.du+edge_id);
+                const int j=__ldg(g.j+edge_id);
+                if(unsigned(j)<unsigned(g.n) && v.w>0.f && v.w<r.cutoff) {
+                    u=make_float4(v.x,v.y,v.z,v.w*r.scale);
+                    point=g.points[edge_id];
+                    source=j;
+                }
+            }
+        }
+        const int after=__shfl_down_sync(full,source,1);
+        unsigned ends=__ballot_sync(full,lane<live && (lane+1==live || after!=source));
+        int k=0;
+        #pragma unroll 1
+        while(ends) {
+            const int end=__ffs(ends);
+            ends&=ends-1;
+            const int j=__shfl_sync(full,source,k);
+            if(j>=0) {
+                const Features x=read_x<Body,Width>(p.x,j,c);
+                Features dx={};
+                #pragma unroll 1
+                for(;k<end;++k) {
+                    const float scaled=__shfl_sync(full,u.w,k);
+                    const int idx=min(int(scaled),r.origin-1);
+                    const unsigned item=__shfl_sync(full,member,k);
+                    const int owner=item>>Tile::edge_bits;
+                    const auto cf=read_coefficients<Width>(table+size_t(idx)*3*Width,c);
+                    const auto a=row[owner].projection.get(lane);
+                    const float4 dir=make_float4(__shfl_sync(full,u.x,k),__shfl_sync(full,u.y,k),
+                                                 __shfl_sync(full,u.z,k),scaled-idx);
+                    const RadialPoint gate{__shfl_sync(full,point.value,k),__shfl_sync(full,point.slope,k)};
+                    const auto f=evaluate_cubic<true>(r,cf,dir.w,gate);
+                    const int id=item&(Tile::edge_limit-1);
+                    const float sum=edge<true>(x,p.dx,j,c,dir,a,f,&dx);
+                    if(lane<4)atomicAdd(reinterpret_cast<float*>(g.grad+id)+lane,sum);
+                }
+                scatter_features<Width>(p.dx,j,c,dx);
+            }
+            k=end;
+        }
+    }
+}
+
+// Each block owns G centers and 32 channels. The second half of a
+// 64-channel projection needs the same gate gradients as the first half.
+template<int Width, int G, bool Packed=false>
+__global__ void __launch_bounds__(32*G,16/G) grouped_vjp(Geometry g,Radial r,LayerData p) {
+    constexpr int halves=Width/32;
+    extern __shared__ float4 storage[];
+    auto* row=reinterpret_cast<SharedRow<Width>*>(storage);
+    const int first=(blockIdx.x/halves)*G, last=min(first+G,g.n);
     const int warp=threadIdx.x/32,lane=threadIdx.x&31;
-    const int c=32*(blockIdx.x&1)+lane;
+    const int c=32*(blockIdx.x%halves)+lane;
     const int from=bound(g.ip[first],g.e),to=bound(g.ip[last],g.e);
     if(to<=from)return;
-    const int count=bound(g.groups[group],to-from);
-    if(count==0)return;
 
     const int i=first+warp;
     if(i<last) {
         activation_grad(p,i,lane,row[warp].dz);
-        activation_grad(p,i,lane+32,row[warp].dz);
+        if constexpr(Width==64) activation_grad(p,i,lane+32,row[warp].dz);
         __syncwarp(full);
-        const auto a=pack(project(p,row[warp].dz,c));
+        Compact a;
+        if constexpr(Width==64) a=pack(project(p,row[warp].dz,c));
+        else a=pack(project_impl<Packed>(p,row[warp].dz,c));
         __syncwarp(full);
         row[warp].projection.put(lane,a);
     }
     __syncthreads();
+    accumulate_groups<Width,G>(g,r,p,row,from,to,first,last,warp,lane,c);
+}
 
-    // Each warp can address any member by index, without waiting on the
-    // preceding edge. Other center tiles may still touch this source.
-    #pragma unroll 1
-    for(int q=warp;q<count;q+=G) {
-        const int2 range=__ldg(g.ranges+from+q);
-        const int start=range.x, size=(range.y&(Geometry::segment-1))+1;
-        const int j=range.y>>Geometry::segment_bits;
-        if(start<from || start>to-size || unsigned(j)>=unsigned(g.n))continue;
-        const Features x=read_x<Body,C>(p.x,j,c);
-        Features dx={};
-        bool touched=false;
-        // Expose the next member load without replicating an entire group.
-        #pragma unroll 2
-        for(int step=0;step<size;++step) {
-            const int2 member=__ldg(g.members+start+step);
-            const int i=member.x, e=member.y;
-            if(unsigned(i-first)>=unsigned(last-first) || unsigned(e)>=unsigned(g.e))continue;
-            const float4 u=__ldg(g.du+e);
-            if(!(u.w>0.f && u.w<r.cutoff))continue;
-            const auto a=row[i-first].projection.get(lane);
-            const Factors f=lookup<C,true,true>(r,u.w,c,e,g.points);
-            const float sum=edge<true>(x,p.dx,j,c,u,a,f,&dx);
-            if(lane<4)atomicAdd(reinterpret_cast<float*>(g.grad+e)+lane,sum);
-            touched=true;
-        }
-        if(touched)scatter_features(p.dx,j,c,dx);
-    }
+template<int Width, int G, bool Packed=false>
+void launch_group(Geometry g,Radial r,LayerData p,cudaStream_t stream) {
+    constexpr int bytes=G*sizeof(SharedRow<Width>);
+    const int blocks=(Width/32)*((g.n-1)/G+1);
+    grouped_vjp<Width,G,Packed><<<blocks,32*G,bytes,stream>>>(g,r,p);
 }

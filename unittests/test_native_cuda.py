@@ -633,7 +633,7 @@ def test_native_coordinate_and_cell_finite_differences(compensated):
 
 @_GPU
 def test_native_grouped_sources_split_images_and_replay(runtime_factory):
-    """Cross a 1024-edge hash segment, then reuse its graph after relabeling."""
+    """Cross multiple hash segments, then reuse the graph after relabeling."""
     reference, make = runtime_factory
     n = 2051
     engine = make(24*n, compensated=False)
@@ -654,7 +654,7 @@ def test_native_grouped_sources_split_images_and_replay(runtime_factory):
     species = torch.where(torch.arange(n)%3 == 0, 7, 31)
     for radius in (32, 0):
         # Give each source 65 distinct images at center zero. All 1105
-        # edges lie inside cutoff, so even this one row needs two segments.
+        # edges lie inside cutoff, so this one row needs several segments.
         images = torch.arange(-radius, radius+1, dtype=torch.float64)/32
         j = torch.cat((sources.repeat_interleave(len(images)), sources,
                        torch.tensor([n-2, n-1, n-1])))
@@ -693,7 +693,7 @@ def test_native_grouped_sources_split_images_and_replay(runtime_factory):
 
 @_GPU
 def test_native_grouped_large_candidate_list_and_replay(runtime_factory):
-    """Reuse the final layer's scratch even when the new index needs more space."""
+    """Rebuild the source order after the grouped VJP borrowed its buffer."""
     reference, make = runtime_factory
     n = 2051
     grid = np.indices((13, 13, 13)).reshape(3, -1).T[:n]
@@ -704,8 +704,7 @@ def test_native_grouped_large_candidate_list_and_replay(runtime_factory):
                   cell=np.eye(3)*128., pbc=True)
     small = batch(atoms)
     assert len(small["idx_i"]) == 4
-    # Two int2 arrays for 240 candidates per atom need more than the
-    # final layer's 14*64 FP32 values per atom. Exercise the extra space.
+    # The graph has 240 candidate slots per atom but only four active edges.
     # Add only distant pairs. Their exact contribution and derivative are
     # zero, so the FP64 reference can omit these extra candidates.
     i = torch.arange(n).repeat_interleave(120)
@@ -734,7 +733,7 @@ def test_native_grouped_large_candidate_list_and_replay(runtime_factory):
 
 @_GPU
 def test_native_grouped_full_segment_length(runtime_factory):
-    """A single neighbor fills all 1024 slots of the encoded segment."""
+    """A single neighbor can fill two entire segments and spill into a third."""
     reference, make = runtime_factory
     n = 2051
     xyz = torch.cartesian_prod(*([torch.arange(13, dtype=torch.float64)] * 3))[:n]*8 + 15
@@ -759,6 +758,7 @@ def test_native_grouped_full_segment_length(runtime_factory):
 
 
 @_GPU
+@pytest.mark.parametrize("runtime_factory", [32, 64], indirect=True)
 @pytest.mark.parametrize("unaligned", ["projection", "next_channel"])
 @pytest.mark.parametrize("props", [_PROPS, ("energy",)])
 def test_native_compact_body_alignment_fallback(runtime_factory, unaligned, props):
@@ -788,15 +788,15 @@ def test_native_compact_body_alignment_fallback(runtime_factory, unaligned, prop
 
 
 @_GPU
-@pytest.mark.parametrize("depth", [4, 5])
-def test_native_energy_and_force_tape_lifetimes(depth):
+@pytest.mark.parametrize("width,depth", [(32, 2), (32, 5), (64, 2), (64, 4), (64, 5)])
+def test_native_energy_and_force_tape_lifetimes(width, depth):
     """Alternate inactive input banks and cross-layer transforms for both parities."""
     from hotpp.entrypoints.train import get_model
     from hotpp.native_cuda import NativeInference
     from unittests.test_inference import configuration
 
     cfg = configuration(layers=depth)
-    cfg["Model"].update(nEmbedding=64, nHidden=64)
+    cfg["Model"].update(nEmbedding=width, nHidden=width)
     model = get_model(cfg, [7, 31], 0., [-6.7, -1.9], 10., 3.)
     model.register_buffer("cutoff", torch.tensor(5.))
     model.register_buffer("all_elements", torch.tensor([7, 31]))

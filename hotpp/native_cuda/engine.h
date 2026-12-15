@@ -41,6 +41,13 @@ bool dense_message_backward(const Geometry&, const Radial&, const Layer&,
 
 extern "C" {
 int hotpp_abi_version();
+// Optional bounded-workspace preparation. A zero limit selects automatically.
+// 'kept' returns zero for a full tape, or the number of retained nonterminal
+// layers when earlier activations are reconstructed from this frame.
+const char *hotpp_prepare_sized(const Potential*, const Frame*, int n, int capacity,
+                                cudaStream_t, void **instance, size_t *bytes,
+                                Geometry64, int float4_tables, const void *exact_radial,
+                                size_t limit, size_t *full_bytes, int *kept);
 const char *hotpp_prepare_geometry64(const Potential*, const Frame*, int n, int capacity,
                                     cudaStream_t, void **instance, size_t *bytes,
                                     Geometry64, int float4_tables, const void *exact_radial);
@@ -67,3 +74,28 @@ bool grouped_message_forward(const Geometry&, const Radial&, const Layer&,
                              const float* const* x, float* const* z, float* const* state,
                              const Layer& after, float* const* next_x, bool end,
                              bool& prepared, cudaStream_t);
+
+// One 32-bit slot in the old reverse order stores a directed edge and
+// its local center. Longer lists fall back to the per-center VJP.
+template<int Centers>
+struct ColumnTile {
+    static_assert(Centers==8 || Centers==16);
+    static constexpr int edge_bits=Centers==16 ? 28 : 29;
+    static constexpr int edge_limit=1<<edge_bits;
+    static constexpr int hash_bits=Centers==16 ? 11 : 10;
+};
+
+int configure_body_groups(int width, int n, int capacity);
+bool body64_backward(const Geometry&, const Radial&, const Layer&,
+                     const float* const* x, const float* const* z,
+                     const float* const* state, float* const* dx, cudaStream_t,
+                     const float4* packed, int group_size);
+
+bool body32_forward(const Geometry&, const Radial&, const Layer&,
+                    const float* const* x, float* const* z, float* const* state,
+                    const Layer& after, float* const* next_x, bool end,
+                    bool& prepared, cudaStream_t);
+bool body32_backward(const Geometry&, const Radial&, const Layer&,
+                     const float* const* x, const float* const* z,
+                     const float* const* state, float* const* dx, cudaStream_t,
+                     const float4* packed, int group_size);

@@ -71,7 +71,8 @@ def library(arch):
                                 "exact_radial.cuh", "packed_linear.cuh",
                                 "dense_backward.cuh", "dense_forward.cuh",
                                 "grouped_backward.cuh", "grouped_forward.cuh",
-                                "projection.cuh", "endpoints.cuh", "channels64.cuh")]
+                                "projection.cuh", "endpoints.cuh", "channels64.cuh",
+                                "endpoints32.cuh", "body32_forward.cuh", "body32_backward.cuh")]
     args = [nvcc, "-O3", "-std=c++17", f"-arch=sm_{arch}", "-Xcompiler=-fPIC",
             "--shared", *(str(p) for p in files[:3]), "-lcublas"]
     digest = hashlib.sha256(subprocess.check_output([nvcc, "--version"]))
@@ -104,6 +105,10 @@ def bind(path):
         lib.hotpp_accepts_float4.restype = I
         lib.hotpp_prepare_float4.argtypes = lib.hotpp_prepare.argtypes
         lib.hotpp_prepare_float4.restype = ct.c_char_p
+    if hasattr(lib, "hotpp_prepare_sized"):
+        lib.hotpp_prepare_sized.argtypes = [*lib.hotpp_prepare.argtypes, Geometry64, I, P,
+                                             ct.c_size_t, ct.POINTER(ct.c_size_t), ct.POINTER(I)]
+        lib.hotpp_prepare_sized.restype = ct.c_char_p
     if hasattr(lib, "hotpp_prepare_geometry64"):
         lib.hotpp_prepare_geometry64.argtypes = [*lib.hotpp_prepare.argtypes, Geometry64, I, P]
         lib.hotpp_prepare_geometry64.restype = ct.c_char_p

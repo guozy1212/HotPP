@@ -57,4 +57,6 @@ assert engine.native.raw_cuda_graph_exec()
 
 显式指定 `native_cuda` 可避免 `auto` 在 16、32 通道模型上选择 Flash。示例使用严格 FP32 矩阵乘法和内联径向插值。换势后请先核对精度，关闭插值可设 `radial_table=False`。只算能量和力时，用 `properties=("energy", "forces")` 并去掉打印位力的代码。
 
-已有 GPU 邻居表可直接调用 `engine(batch)`。详见 [原生引擎的模型限制和输入说明](NATIVE_CUDA_CN.md)。
+大体系用 32 或 64 通道模型时，保持示例中的内联径向插值和严格 FP32 设置即可。支持的多层模型在显存紧张时会自动重算当前帧的部分中间结果。也可在构造时用 `workspace_limit_bytes` 限制引擎工作区。首次推理后，`engine.native.workspace_bytes` 给出实际字节数，`engine.native.retained_layers` 为 0 表示保留完整中间结果。模型、输入输出和外部邻居表另占显存。
+
+已有 GPU 邻居表可直接调用 `engine(batch)`。详见 [原生引擎的模型限制、显存预算和输入说明](NATIVE_CUDA_CN.md)。

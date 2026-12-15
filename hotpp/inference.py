@@ -483,6 +483,8 @@ class PreparedInference:
     products with FP32 accumulation. Validate both approximations for new models.
     ``static_input_keys`` is an advanced deployment option: callers must
     rebuild the runtime before any named tensor value changes.
+    For native_cuda, workspace_limit_bytes optionally caps the internal CUDA
+    arena. Inputs, outputs and model weights are outside that arena.
     """
 
     def __init__(
@@ -502,6 +504,7 @@ class PreparedInference:
         backend="fast",
         radial_table=False,
         compensated=False,
+        workspace_limit_bytes=None,
     ):
         if backend not in ("fast", "fused", "flash", "native_cuda", "auto"):
             raise ValueError("backend must be 'fast', 'fused', 'flash', 'native_cuda' or 'auto'")
@@ -546,6 +549,8 @@ class PreparedInference:
                 reference, radial_table, compensated, staged_inputs, static_input_keys, fuse_radial
             )
             backend = "flash" if self.fallback_reason else "native_cuda"
+        if workspace_limit_bytes is not None and backend != "native_cuda":
+            raise ValueError("workspace_limit_bytes requires the native_cuda backend")
         self.backend = backend
         self._use_fused = backend in ("fused", "flash")
         if backend == "native_cuda":
@@ -555,6 +560,7 @@ class PreparedInference:
             self.native = NativeInference(
                 reference, properties=self.properties, compensated=compensated, radial_table=radial_table,
                 capacity_multiple=self.capacity_multiple, capacity_factor=self.capacity_factor,
+                workspace_limit_bytes=workspace_limit_bytes,
             )
             self.model = self.native._weights
             self.model_device, self.model_dtype = self.native.device, torch.float32

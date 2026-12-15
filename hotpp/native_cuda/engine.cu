@@ -39,7 +39,7 @@ __device__ float3 load3(const float* p, int i) {
 // envelope and its derivative are independent of knot spacing.
 bool shared_cutoff(const Potential& p) {
     const Radial& r=p.layers[0].radial;
-    if(p.width!=64 || r.scale<=0 || r.origin<=0 || r.origin>=INT32_MAX/(12*p.width))
+    if((p.width!=32 && p.width!=64) || r.scale<=0 || r.origin<=0 || r.origin>=INT32_MAX/(12*p.width))
         return false;
     for(int i=1;i<p.count;++i) {
         const Radial& t=p.layers[i].radial;
@@ -49,10 +49,10 @@ bool shared_cutoff(const Potential& p) {
     }
     return true;
 }
-__global__ void pack_coefficients(const float *src, float4 *dst, int count) {
+__global__ void pack_coefficients(const float *src, float4 *dst, int count, int width) {
     const int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=count) return;
-    constexpr int stride=3*64;
+    const int stride=3*width;
     const float *p=src+(i/stride)*4*stride+i%stride;
     dst[i]=make_float4(p[0],p[stride],p[2*stride],p[3*stride]);
 }
@@ -139,30 +139,21 @@ __global__ void reorder(Geometry g) {
     g.jo[g.jp[g.j[e]]+slot.y]=e;
 }
 
-// Each output interval starts at the center-CSR position, not at a
-// global counter. The lists are additional views: neither CSR, edge ID,
-// direction nor source index is overwritten. Include every retained edge,
-// even outside cutoff; consumers apply their usual distance guard.
-//
-// One block owns a group of consecutive centers. Half-full hash segments
-// bound the number of probes, even for a pathological row. Repeated images
-// share features but retain separate edge IDs. Different segments may produce
-// separate ranges for the same source.
+// After the last layer has consumed the reverse CSR, its edge order
+// is scratch for grouping body sources. The next frame rebuilds both
+// orders before reading either. Replayed prefixes never include End.
+template<int G>
 __global__ void build_columns(Geometry g) {
-    constexpr int HashBits=Geometry::segment_bits+1, Slots=1<<HashBits;
-    constexpr int Capacity=Geometry::segment;
+    constexpr int HashBits=ColumnTile<G>::hash_bits, Slots=1<<HashBits;
+    constexpr int Capacity=Slots/2;
     static_assert(Capacity%B==0);
     __shared__ int tag[Slots], top[Slots], occupied[Capacity], size, elems;
     constexpr int PerThread=Capacity/B;
     const int block=blockIdx.x, t=threadIdx.x;
-    const int start=block*Geometry::centers, last=min(g.n,start+Geometry::centers);
+    const int start=block*G, last=min(g.n,start+G);
     const int a=g.ip[start], end=g.ip[last];
-    if(a>=end) {
-        if(t==0) g.groups[block]=0;
-        return;
-    }
+    if(a>=end) return;
     constexpr int span=Capacity;
-    int count=0;
     for(int base=a;base<end;base+=span) {
         const int stop=min(end,base+span);
         if(t==0) {size=0; elems=0;}
@@ -200,9 +191,6 @@ __global__ void build_columns(Geometry g) {
             const int h=occupied[k],len=top[h];
             const int dst=base+atomicAdd(&elems,len);
             top[h]=dst;
-            // len fits in one segment. The C=64, 51*n*C bound on n
-            // leaves more than the required low bits for this length.
-            g.ranges[a+count+k]=make_int2(dst,(tag[h]<<Geometry::segment_bits)|(len-1));
         }
         __syncthreads();
         #pragma unroll
@@ -210,12 +198,10 @@ __global__ void build_columns(Geometry g) {
             const int e=edges[z];
             if(e<0)continue;
             const int dst=top[tags[z]]+offsets[z];
-            g.members[dst]=make_int2(g.i[e],e);
+            g.jo[dst]=int((unsigned(g.i[e]-start)<<ColumnTile<G>::edge_bits)|unsigned(e));
         }
-        count+=used;
         if(stop<end) __syncthreads();
     }
-    if(t==0) g.groups[block]=count;
 }
 
 __global__ void embed(int n, int c, int nz, const int64_t* z, const float* table, float* state) {
@@ -356,11 +342,11 @@ constexpr int components[]={1,3,9};
 struct Tape {float *x[3]{}, *z[3]{};};
 // Store a frozen [output, path, input] matrix with the paths adjacent.
 // The rank-zero projection uses three paths and pads the fourth with zero.
-__global__ void pack_projection(float4* dst,const float* src,int count) {
+__global__ void pack_projection(float4* dst,const float* src,int count,int width) {
     const int t=blockIdx.x*blockDim.x+threadIdx.x;
-    if(t>=64*64)return;
-    const float* w=src+(t/64)*count*64+t%64;
-    dst[t]=make_float4(w[0],w[64],w[128],count==4?w[192]:0.f);
+    if(t>=width*width)return;
+    const float* w=src+(t/width)*count*width+t%width;
+    dst[t]=make_float4(w[0],w[width],w[2*width],count==4?w[3*width]:0.f);
 }
 
 struct Launch {
@@ -369,10 +355,13 @@ struct Launch {
     // source atoms from the tape regardless of the tile boundary.
     static constexpr int chunk=2048;
     bool compact=false;
+    // Positive only for memory-constrained force plans. Keep this many
+    // nonterminal layers, reconstruct older activations from this frame.
+    int retained=0;
     PackedMatrices matrices;
     Geometry64 wide{};
     Geometry g;
-    bool grouped=false;
+    int group_size=0;
     unsigned *keys=nullptr,*sorted_keys=nullptr;
     int *rank=nullptr,*rows=nullptr,*sorted_rows=nullptr;
     int64_t *sorted=nullptr;
@@ -402,7 +391,10 @@ struct Launch {
                 tables[l]=a.get<float4>(size_t(packed->layers[l].radial.origin+1)*3*c);
         }
         if(!ptr) check(cub::DeviceScan::ExclusiveSum(nullptr,scan_size,g.ip,g.ip,n+1));
-        if(grouped) {
+        // Batched structures and species ordering often separate spatial
+        // neighbors. Refresh the feature order every frame even if the
+        // current degree does not warrant a grouped backward kernel.
+        if(group_size || (compact && n>=8192 && depth>2)) {
             keys=a.get<unsigned>(n);
             sorted_keys=a.get<unsigned>(n);
             rows=a.get<int>(n);
@@ -438,8 +430,27 @@ struct Launch {
         float* bank[2]{};
         if(compact && !derivatives)
             for(float*& b:bank)b=a.get<float>(std::max(13*nc,size_t(60)*c));
-        tape.resize(depth);
+        tape.assign(depth,Tape{});
+        float *rolling_x=nullptr,*rolling_z=nullptr;
+        if(retained) {
+            // The last input is also the first dx. Before an earlier VJP,
+            // the next input is always dead, so K+1 banks suffice for K
+            // stored layers. The terminal activation has only scalar rank.
+            rolling_x=a.get<float>(size_t(retained+1)*13*nc);
+            rolling_z=a.get<float>(size_t(retained)*13*nc+nc);
+        }
         for(int h=0;h<depth;h++) {
+            if(retained) {
+                const size_t xoff=size_t(h%(retained+1))*13*nc;
+                const size_t zoff=size_t(h+1==depth ? retained : h%retained)*13*nc;
+                for(int q=0;q<3;++q) {
+                    const size_t off=(q==0 ? 0 : q==1 ? nc : 4*nc);
+                    tape[h].x[q]=rolling_x?rolling_x+xoff+off:nullptr;
+                    if(h+1<depth || !q)
+                        tape[h].z[q]=rolling_z?rolling_z+zoff+off:nullptr;
+                }
+                continue;
+            }
             if(compact && !derivatives) {
                 float* base=bank[h%2];
                 for(int q=0;q<3;++q) {
@@ -453,23 +464,14 @@ struct Launch {
             for(int q=0;q<3;q++) {
                 if(h>0 || q==0)tape[h].x[q]=derivatives?a.get<float>(nc*components[q]):temp[q];
             }
-            // Only the very last z is dead when the ranges are built.
-            // Its x storage is still needed for the body input gradients.
-            Arena scratch=a;
             for(int q=0;q<3;q++) {
                 if(h+1<depth || q==0)tape[h].z[q]=derivatives?a.get<float>(nc*components[q]):temp[q];
-            }
-            if(grouped && h+1==depth) {
-                g.ranges=scratch.get<int2>(e);
-                g.members=scratch.get<int2>(e);
-                g.groups=scratch.get<int>((n-1)/Geometry::centers+1);
-                a.size=std::max(a.size,scratch.size);
             }
         }
         // Avoid allocating more weights than the workspace saved by
         // compact plans on tiny systems or in very deep networks.
-        const size_t packed_count=size_t(3)*64*64;
-        if(compact && derivatives &&
+        const size_t packed_count=size_t(3)*c*c;
+        if(compact && depth>2 && derivatives &&
            size_t(depth-2)*packed_count*sizeof(float4)<=16*nc*sizeof(float)) {
             projection_weights.resize(depth);
             for(int l=1;l+1<depth;++l)
@@ -510,7 +512,10 @@ struct Launch {
         // Set only during graph construction, when a body also writes
         // the transformed inputs of the following layer on the same stream.
         int ready_layer=-1;
-        auto pass = [&](int l, bool back) {
+        auto pass = [&](int l, bool back, bool save=true, bool tail=false) {
+            // A reconstructed prefix only keeps the last K projections.
+            // For its last layer we need z but never the next residual.
+            save=save && derivatives;
             const Layer& b=p.layers[l];
             Radial radial=b.radial;
             if(packed && !prepacked) radial.table=reinterpret_cast<float*>(tables[l]);
@@ -535,6 +540,7 @@ struct Launch {
             // replaces it with dx. All subsequent body pullbacks can
             // reuse those same three ranks for their gradients.
             float** end_dx=compact?tape.back().x:separate;
+            if(compact && retained && kind==1) end_dx=tape[l+1].x;
             float** dx=kind==2 ? end_dx : a.z;
             float* y[3]={paths,nullptr,nullptr};
             if(compact && kind==0) {
@@ -550,33 +556,41 @@ struct Launch {
                 const int d=components[q];
                 const size_t offset=size_t(start)*d*c;
                 float* target=a.z[q]+offset;
-                if(compact && !derivatives && kind==1)
+                if(tail) {
+                    matrices.apply(h,s,b.projection[q].forward,count*d,input,target,false);
+                    return;
+                }
+                if(compact && !save && kind==1)
                     target=tape[l+1].x[0]+size_t(51)*count*c;
+                // Start needs only x[0]. When z is not saved its fallback
+                // projection can borrow the unused rank-two input.
+                if(retained && !save && kind==0) target=a.x[2];
                 float* dst=state[q]+offset;
-                if(kind==0 && c==64 && channels64::start_fuse(b,q,count,g.points!=nullptr,
-                    input,derivatives ? target : nullptr,dst,s)) return;
-                if(kind==1 && projection::apply(b,q,count,input,derivatives ? target : nullptr,dst,s))
+                if(kind==0 && channels64::start_fuse(b,q,count,g.points!=nullptr,
+                    input,save ? target : nullptr,dst,s)) return;
+                if(kind==1 && projection::apply(b,q,count,input,save ? target : nullptr,dst,s))
                     return;
                 matrices.apply(h,s,b.projection[q].forward,count*d,input,target,false);
                 activate(s,count,c,d,target,(kind || !q) ? dst : nullptr,
                          b.gate_weight[q],b.gate_bias[q],nullptr,dst);
             };
             if(!back) {
-                if(ready_layer!=l && (c!=64 || !channels64::channels(b,n,kind,false,state,a.x,s)))
+                if(ready_layer!=l && !channels64::channels(b,n,kind,false,state,a.x,s))
                     for(int q=0;q<(kind==0 ? 1 : 3);q++)
                         matrices.apply(h,s,b.channel[q].forward,n*components[q],state[q],a.x[q],false);
                 if(compact && kind==1) {
                     bool prepared=false;
-                    if(grouped_message_forward(g,radial,b,a.x,derivatives?a.z:nullptr,state,p.layers[l+1],
-                                               tape[l+1].x,l+2==p.count,prepared,s)) {
+                    auto forward=c==32 ? body32_forward : grouped_message_forward;
+                    if(forward(g,radial,b,a.x,save?a.z:nullptr,state,p.layers[l+1],
+                               tail ? nullptr : tape[l+1].x,l+2==p.count,prepared,s)) {
                         if(prepared) ready_layer=l+1;
                         return;
                     }
                     // A body that fell back did not prefill the next input.
-                    // For energy only, the projection target follows the tile
+                    // Without saved activations the projection follows the tile
                     // in that same unused bank, never the current layer's x.
                     float* scratch=tape[l+1].x[0];
-                    const int tile_size=std::min(chunk,std::max(1,13*n/(derivatives?51:60)));
+                    const int tile_size=std::min(chunk,std::max(1,13*n/(save?51:60)));
                     for (int start=0;start<n;) {
                         int count=std::min(n-start,tile_size);
                         size_t extent=size_t(count)*c;
@@ -591,9 +605,10 @@ struct Launch {
             }
             // A fused VJP reads z until the last center completes. Keep dx
             // in storage disjoint from x, z and all live residuals.
-            const bool fused=back && kind==1 &&
-                dense_message_backward(g,radial,b,a.x,a.z,state,end_dx,s,
-                    projection_weights.empty()?nullptr:projection_weights[l]);
+            auto backward=c==32 ? body32_backward : body64_backward;
+            const bool fused=back && kind==1 && (c!=32 || compact) &&
+                backward(g,radial,b,a.x,a.z,state,end_dx,s,
+                         projection_weights.empty()?nullptr:projection_weights[l],group_size);
             if (back && kind==1 && compact && !fused)
                 throw std::runtime_error("Compact body requires a fused message VJP");
             if(fused) dx=end_dx;
@@ -605,7 +620,7 @@ struct Launch {
             if(!fused) {
                 for(int q=0;q<outputs;++q) {
                     const int d=components[q];
-                    if(kind==0 && c==64 && channels64::start_grad(b,q,n,a.z[q],state[q],y[q],s))
+                    if(kind==0 && channels64::start_grad(b,q,n,a.z[q],state[q],y[q],s))
                         continue;
                     activate(s,n,c,d,a.z[q],nullptr,b.gate_weight[q],b.gate_bias[q],
                              state[q],a.z[q]);
@@ -615,7 +630,7 @@ struct Launch {
             }
             // The residual carries the previous adjoint, except for ranks
             // absent at the readout. The embedding has no spatial gradient.
-            if(kind && (c!=64 || !channels64::channels(b,n,kind,true,dx,state,s)))
+            if(kind && !channels64::channels(b,n,kind,true,dx,state,s))
                 for(int q=0;q<3;q++)
                     matrices.apply(h,s,b.channel[q].reverse,n*components[q],dx[q],state[q],kind!=2 || !q);
         };
@@ -625,11 +640,36 @@ struct Launch {
         if(derivatives) {
             matrices.apply(h,s,p.readout.reverse,n,paths,state[0],false);
             pass(p.count-1,true);
-            if(grouped) {
-                const int groups=(n-1)/Geometry::centers+1;
-                build_columns<<<groups,B,0,s>>>(g);
+            if(group_size) {
+                const int groups=(n-1)/group_size+1;
+                if(group_size==16) build_columns<16><<<groups,B,0,s>>>(g);
+                else build_columns<8><<<groups,B,0,s>>>(g);
             }
-            for(int l=p.count-2;l>=0;l--) pass(l,true);
+            int first=retained ? p.count-1-retained : 0;
+            for(int l=p.count-2;l>=0;l--) {
+                if(l>=first) {
+                    pass(l,true);
+                    continue;
+                }
+                // A prefix ends in a body (or Start). Its last z buffer
+                // is unused until then. Borrow it for the replay residual,
+                // leaving the incoming adjoints in their original storage.
+                first=std::max(0,l-retained+1);
+                float* residual[3];
+                std::copy_n(tape[l].z,3,residual);
+                std::swap(state,residual);
+                embed<<<blocks(n*c),B,0,s>>>(n,c,p.elements,f.species,p.embedding,state[0]);
+                ready_layer=-1;
+                for(int k=0;k<l;++k) pass(k,false,k>=first);
+                // The next x is dead. Store the last body z there and use
+                // the old residual as dx. A lone Start instead writes z
+                // directly over its residual after the embedding is read.
+                if(l) std::swap(tape[l].z,tape[l+1].x);
+                pass(l,false,true,true);
+                std::swap(state,residual);
+                pass(l,true);
+                if(l) std::swap(tape[l].z,tape[l+1].x);
+            }
             if(f.scaling) {
                 chain<true><<<blocks(g.e),B,0,s>>>(g,f,virial,wide);
                 finish<<<1,9*32,0,s>>>(f,virial,blocks(g.e));
@@ -646,7 +686,8 @@ thread_local std::string error;
 extern "C" int hotpp_abi_version() { return 1; }
 static const char *prepare_impl(const Potential* p, const Frame* f, int n, int e,
                                     cudaStream_t owner, void **result, size_t *bytes,
-                                    const ExactRadial* networks, bool prepacked, Geometry64 wide={}) {
+                                    const ExactRadial* networks, bool prepacked, Geometry64 wide={},
+                                    size_t limit=0, size_t* full_bytes=nullptr, int* kept=nullptr) {
     try {
         if(!p || !p->layers || !f || !result || !bytes)
             throw std::invalid_argument("Missing native model, frame or output descriptor");
@@ -679,12 +720,12 @@ static const char *prepare_impl(const Potential* p, const Frame* f, int n, int e
         if(prepacked && !run.packed) throw std::invalid_argument("Invalid packed radial layout");
         run.prepacked=prepacked;
         // A minimum of four centers leaves room for one fallback tile.
-        run.compact=n>=4 && run.packed && p->count>2;
+        run.compact=n>=4 && run.packed;
         for (int i=1;run.compact && i+1<p->count;++i)
             for (int q=0;q<3;++q) {
                 const auto& pmap=p->layers[i].projection[q];
-                if (pmap.reverse.hi || pmap.forward.hi || pmap.forward.n!=64 ||
-                    pmap.forward.k!=(q ? 256 : 192)) run.compact=false;
+                if (pmap.reverse.hi || pmap.forward.hi || pmap.forward.n!=p->width ||
+                    pmap.forward.k!=(q ? 4 : 3)*p->width) run.compact=false;
             }
         if(run.compact && run.derivatives) {
             for(int l=1;l+1<p->count;++l)
@@ -696,25 +737,63 @@ static const char *prepare_impl(const Potential* p, const Frame* f, int n, int e
         }
         // Graph shape chooses a schedule. Occupancy and grouping are rebuilt
         // on-device for every frame, even if the edge capacity is unchanged.
-        // Reusing source features in groups of eight also pays off below
-        // the projection tile size for dense graphs with enough centers.
-        run.grouped=run.compact && run.derivatives && n>=768 && e>=24*n;
+        if(run.compact && p->count>2 && run.derivatives)
+            run.group_size=configure_body_groups(p->width,n,e);
         run.matrices.collect(*p,run.derivatives);
-        *bytes=run.layout(nullptr,n,e,p->width,p->count);
-        check(cudaMalloc(&engine->workspace,*bytes));
+        // Select once during capture. A rolling tape trades recomputation
+        // for space without lowering precision or changing the neighbor list.
+        auto measure=[&](int layers) {
+            run.retained=layers;
+            return run.layout(nullptr,n,e,p->width,p->count);
+        };
+        const size_t full=measure(0);
+        if(full_bytes) *full_bytes=full;
+        size_t free=0,total=0;
+        check(cudaMemGetInfo(&free,&total));
+        const size_t available=limit ? std::min(limit,free) : free;
+        // Leave some room for graph creation and the caller. This is advisory:
+        // an otherwise valid plan can still use the final part of the budget.
+        const size_t target=std::min(available,free-std::min(free/16,size_t(256)<<20));
+        const bool can_recompute=run.compact && n>=5 && run.derivatives && p->count>=3;
+        *bytes=full;
+        if(can_recompute && full>target) {
+            const size_t smallest=measure(1);
+            if(smallest<full) {
+                int lo=1,hi=p->count-2;
+                while(lo<hi) {
+                    const int mid=lo+(hi-lo+1)/2;
+                    if(measure(mid)<=target) lo=mid;
+                    else hi=mid-1;
+                }
+                *bytes=measure(lo);
+            } else measure(0);
+        }
+        if(*bytes>available)
+            throw std::runtime_error("Native CUDA workspace needs at least "+std::to_string(*bytes)+
+                                     " bytes, available budget "+std::to_string(available)+
+                                     " bytes (full plan "+std::to_string(full)+")");
+        auto allocation=cudaMalloc(&engine->workspace,*bytes);
+        if(allocation==cudaErrorMemoryAllocation && can_recompute && run.retained!=1) {
+            cudaGetLastError();
+            *bytes=measure(1);
+            if(*bytes<=available) allocation=cudaMalloc(&engine->workspace,*bytes);
+        }
+        check(allocation);
+        if(kept) *kept=run.retained;
         run.layout(static_cast<char*>(engine->workspace),n,e,p->width,p->count);
         const bool packed_matrices=run.matrices.enqueue(owner);
         if(!run.projection_weights.empty()) {
             for(int l=1;l+1<p->count;++l)
                 for(int q=0;q<3;++q)
-                    pack_projection<<<blocks(64*64),B,0,owner>>>(
-                        run.projection_weights[l]+q*64*64,p->layers[l].projection[q].forward.w,q?4:3);
+                    pack_projection<<<blocks(p->width*p->width),B,0,owner>>>(
+                        run.projection_weights[l]+q*p->width*p->width,
+                        p->layers[l].projection[q].forward.w,q?4:3,p->width);
         }
         if(run.packed && !prepacked) {
             for(int l=0;l<p->count;++l) {
                 const auto& radial=p->layers[l].radial;
                 const int count=(radial.origin+1)*3*p->width;
-                pack_coefficients<<<blocks(count),B,0,owner>>>(radial.table,run.tables[l],count);
+                pack_coefficients<<<blocks(count),B,0,owner>>>(radial.table,run.tables[l],count,p->width);
             }
         }
         if(!run.projection_weights.empty() || packed_matrices || (run.packed && !prepacked)) {
@@ -736,6 +815,15 @@ static const char *prepare_impl(const Potential* p, const Frame* f, int n, int e
         *result=engine.release();
         return nullptr;
     } catch(const std::exception& e) { error=e.what(); return error.c_str(); }
+}
+extern "C" const char *hotpp_prepare_sized(const Potential* p,const Frame* f,
+                                    int n,int e,cudaStream_t owner,void** result,size_t* bytes,
+                                    Geometry64 wide,int prepacked,const void* networks,
+                                    size_t limit,size_t* full_bytes,int* kept) {
+    if(bool(wide.positions)!=bool(wide.offsets))
+        return "Incomplete double geometry";
+    return prepare_impl(p,f,n,e,owner,result,bytes,static_cast<const ExactRadial*>(networks),
+                        prepacked!=0,wide,limit,full_bytes,kept);
 }
 extern "C" const char *hotpp_prepare_exact(const Potential* p, const Frame* f, int n, int e,
                                     cudaStream_t owner, void **result, size_t *bytes,

@@ -29,13 +29,19 @@ class NativeInference:
     backend = "native_cuda"
 
     def __init__(self, model, *, properties=("energy","forces"), capacity_factor=1.05,
-                 capacity_multiple=256, compensated=False, radial_table="inline"):
+                 capacity_multiple=256, compensated=False, radial_table="inline",
+                 workspace_limit_bytes=None):
         self.properties = tuple(properties)
         if not self.properties or set(self.properties) - {"energy","forces","virial","stress"}:
             raise ValueError("Expected energy, forces, virial or stress")
         if not (math.isfinite(capacity_factor) and capacity_factor >= 1
                 and isinstance(capacity_multiple, int) and capacity_multiple > 0):
             raise ValueError("Invalid native capacity")
+        if workspace_limit_bytes is not None and (
+                type(workspace_limit_bytes) is not int or
+                not 0 < workspace_limit_bytes <= ct.c_size_t(-1).value):
+            raise ValueError("workspace_limit_bytes must be a positive integer or None")
+        self.workspace_limit_bytes = workspace_limit_bytes
         self.capacity_factor, self.capacity_multiple = capacity_factor, capacity_multiple
         self.strain = bool({"virial","stress"}.intersection(self.properties))
         self.device = next(model.parameters()).device
@@ -61,6 +67,7 @@ class NativeInference:
 
     def _clear_graph_state(self):
         self.n = self.capacity = self.workspace_bytes = self._active = 0
+        self.full_workspace_bytes = self.retained_layers = 0
         self.geometry_dtype = None
         self._finalizer = self._handle = None
         self._inputs = self._outputs = None
@@ -125,9 +132,18 @@ class NativeInference:
         handle, size = P(), ct.c_size_t()
         args = (ct.byref(self._weights.potential), ct.byref(frame), n, cap,
                 self._stream.cuda_stream, ct.byref(handle), ct.byref(size))
+        wide = Geometry64()
+        full_size, kept = ct.c_size_t(), ct.c_int()
         if geometry_dtype == torch.float64:
             wide = Geometry64(ptrs["coordinate"], ptrs["offset"])
             frame.coordinate = frame.offset = None
+        if hasattr(self._lib, "hotpp_prepare_sized"):
+            _check(self._lib.hotpp_prepare_sized(
+                *args, wide, self._weights.vector_tables, self._weights.exact,
+                self.workspace_limit_bytes or 0, ct.byref(full_size), ct.byref(kept)))
+        elif self.workspace_limit_bytes is not None:
+            raise RuntimeError("Rebuild the native library for bounded workspace support")
+        elif geometry_dtype == torch.float64:
             _check(self._lib.hotpp_prepare_geometry64(
                 *args, wide, self._weights.vector_tables, self._weights.exact))
         elif self._weights.exact is not None:
@@ -141,6 +157,8 @@ class NativeInference:
         self._inputs, self._outputs = raw, outputs
         self.n, self.capacity, self._active = n, cap, cap
         self.workspace_bytes = size.value
+        self.full_workspace_bytes = full_size.value or size.value
+        self.retained_layers = kept.value
         self.geometry_dtype = geometry_dtype
         self.captures += 1
 

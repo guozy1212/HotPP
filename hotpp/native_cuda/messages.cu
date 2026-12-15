@@ -431,10 +431,17 @@ void run_forward(Geometry g, Radial r, Input x, Output y, cudaStream_t stream) {
 
 namespace {
 #include "endpoints.cuh"
+#include "endpoints32.cuh"
 
 template<int C, bool Shared=false>
 void dispatch(Geometry g, Radial r, int kind, Input x, Input dy, Output out,
               cudaStream_t stream, bool reverse) {
+    if constexpr (C==32 && Shared) {
+        if(kind!=Body) {
+            endpoints32::launch(g,r,kind,x,dy,out,stream,reverse);
+            return;
+        }
+    }
     if constexpr (C==64 && Shared) {
         if (kind!=Body) {
             if(g.e<16*g.n) endpoints::launch<1>(g,r,kind,x,dy,out,stream,reverse);
@@ -481,7 +488,10 @@ void run(const Geometry& g, const Radial& r, int kind, const float* const* x,
     const Output result = reverse && kind == Start ? Output{} : Output{out[0], out[1], out[2]};
     switch (g.c) {
         case 16: dispatch<16>(g,r,kind,features,grads,result,stream,reverse); break;
-        case 32: dispatch<32>(g,r,kind,features,grads,result,stream,reverse); break;
+        case 32:
+            if(g.points) dispatch<32,true>(g,r,kind,features,grads,result,stream,reverse);
+            else dispatch<32>(g,r,kind,features,grads,result,stream,reverse);
+            break;
         case 64:
             if (g.points) dispatch<64,true>(g,r,kind,features,grads,result,stream,reverse);
             else dispatch<64>(g,r,kind,features,grads,result,stream,reverse);
@@ -504,7 +514,7 @@ void message_backward(const Geometry& g, const Radial& r, int kind,
 
 void body_tile(const Geometry& g,const Radial& r,int first,int count,
                const float* const* x,float* const* y,cudaStream_t stream) {
-    if (!g.points || g.c!=64 || first<0 || count<=0 || first>g.n-count ||
+    if (!g.points || (g.c!=64 && g.c!=32) || first<0 || count<=0 || first>g.n-count ||
         !r.table || r.origin<1 || r.scale<=0 || r.power<0 || r.power>16 ||
         !(0.f<=r.start && r.start<r.cutoff && double(r.scale)*r.cutoff<=r.origin))
         throw std::invalid_argument("Invalid body tile geometry");
@@ -514,10 +524,14 @@ void body_tile(const Geometry& g,const Radial& r,int first,int count,
     // map exactly the count selected centers, without excess center lanes.
     const Input input{x[0],x[1],x[2]};
     const Output out{y[0],y[1],y[2]};
-    if (g.e<16*g.n)
+    if (g.c==32)
+        forward<Body,32,true,1><<<count,32,0,stream>>>(rows,r,input,out);
+    else if (g.e<16*g.n)
         forward<Body,64,true,2><<<count,128,0,stream>>>(rows,r,input,out);
     else
         dense_forward::body<<<2*count,128,0,stream>>>(rows,r,input,out);
 }
 
 #include "grouped_forward.cuh"
+#include "body32_forward.cuh"
+#include "body32_backward.cuh"
