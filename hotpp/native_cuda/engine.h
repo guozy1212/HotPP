@@ -112,5 +112,9 @@ bool body32_forward(const Geometry&, const Radial&, const Layer&,
                     bool& prepared, cudaStream_t, bool symmetric, bool tensor_cores);
 bool body32_backward(const Geometry&, const Radial&, const Layer&,
                      const float* const* x, const float* const* z,
-                     const float* const* state, float* const* dx, cudaStream_t,
-                     const float4* packed, int group_size, bool symmetric);
+                     float* const* state, float* const* dx, cudaStream_t,
+                     const float4* packed, int group_size, bool symmetric,
+                     const Layer* pending, const float* const* adj);
+
+void end_pull32(const Geometry&,const Radial&,const Layer&,const float* const* x,
+                const float* grad,float* const* state,cudaStream_t);

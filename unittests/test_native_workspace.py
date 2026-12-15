@@ -186,3 +186,43 @@ def test_width32_small_frame_without_repacked_weights(table, monkeypatch):
     assert not rt._weights.vector_tables
     for frame in (*_boundary_frames(), _frames()["right"]):
         _check(rt(_device(frame)), _oracle(oracle, frame), frame)
+
+
+@_GPU
+@pytest.mark.parametrize("width,slots", [(32, 24), (32, 56)])
+def test_directed_replay_and_property_subsets(width, slots):
+    """Replay with sparse one-way rows, shuffled labels and periodic offsets."""
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("compensated Tensor Core path requires SM80+")
+    frames = _frames()
+    # Only one of 21 atoms has outgoing edges. At least one whole group
+    # is empty even after spatial sorting. Its neighbors still receive force.
+    f = frames["left"]
+    edge = torch.nonzero(f["offset"].abs().sum(1) > 0)[0, 0].item()
+    sparse = dict(f, coordinate=torch.cat([f["coordinate"] + 32.*i for i in range(3)]),
+                  atomic_number=f["atomic_number"].repeat(3), n_atoms=3*f["n_atoms"],
+                  batch=f["batch"].repeat(3))
+    for key in ("idx_i", "idx_j", "offset"):
+        sparse[key] = f[key][[edge, edge]]
+    n = 8211  # Partial groups above the spatial sort threshold.
+    model = _model(width, 5)
+    oracle = copy.deepcopy(model).double()
+    options = dict(radial_table="inline", compensated=True, capacity_factor=1.,
+                   capacity_multiple=slots*n)
+    model.cuda()
+    full = NativeInference(model, properties=_PROPS, **options)
+    energy = NativeInference(model, properties=("energy",), **options)
+    force = NativeInference(model, properties=("forces",), **options)
+    rng = torch.Generator().manual_seed(853)
+    for i, frame in enumerate((f, frames["shuffled"], sparse, frames["isolated"], frames["return"])):
+        data, expected = _copies(frame, _oracle(oracle, frame), n//len(frame["coordinate"]), rng)
+        device = _device(data)
+        _check(full(device), expected, data)
+        _check(energy(device), {"energy": expected["energy"]}, data)
+        _check(force(device), {"forces": expected["forces"]}, data)
+        if not i:
+            budget = full.workspace_bytes - 64*n*width*4
+            limited = NativeInference(model, properties=_PROPS, workspace_limit_bytes=budget, **options)
+        _check(limited(device), expected, data)
+        assert limited.retained_layers == 1 and limited.workspace_bytes <= budget
+        assert all(r.captures == 1 and r.capacity == slots*n for r in (full, energy, force, limited))

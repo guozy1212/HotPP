@@ -31,7 +31,7 @@ __device__ __forceinline__ void messages(const Geometry& g,const Radial& r,
         float t=0.f, env=0.f;
         float4 d={};
         if(base+c<stop) {
-            const int e=g.io[base+c];
+            const int e=g.edge_at(base+c);
             if(unsigned(e)<unsigned(g.e)) {
                 d=g.du[e];
                 const int src=g.j[e];
@@ -239,7 +239,7 @@ bool body32_forward(const Geometry& g,const Radial& r,const Layer& layer,
     using namespace body32_fwd;
     using grouped_forward::aligned;
     prepared=false;
-    if(g.c!=C || !g.points || !g.ip || !g.io || !g.du || !g.j ||
+    if(g.c!=C || !g.points || !g.ip || !g.du || !g.j ||
        g.n<1 || g.n>INT32_MAX/(9*C) || g.e<1 || !x || !state ||
        !r.table || !aligned(r.table) || r.scale<=0 || r.origin<1 ||
        r.origin>INT32_MAX/(3*C) || r.power<0 || r.power>16 ||

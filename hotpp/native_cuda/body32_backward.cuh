@@ -4,7 +4,7 @@
 namespace {
 namespace body32_bwd {
 constexpr int C=32, Warps=4;
-using dense::LayerData;
+using LayerData=dense::LayerData32;
 using dense::full;
 
 // Each center owns its directed edge IDs, including multiple images of
@@ -20,7 +20,7 @@ struct Tile {
         int e=-1;
         int2 id=make_int2(-1,0);
         if(c<count) {
-            const int edge=g.io[base+c];
+            const int edge=g.edge_at(base+c);
             if(unsigned(edge)<unsigned(g.e)) {
                 const float4 u=g.du[edge];
                 const int j=g.j[edge];
@@ -47,7 +47,14 @@ __global__ void vjp(Geometry g,Radial r,LayerData p) {
     const int i=blockIdx.x*Warps+warp;
     if(i>=g.n)return;
     const int begin=bound(g.ip[i],g.e),end=bound(g.ip[i+1],g.e);
-    if(begin>=end)return;
+    if(begin>=end) {
+        // A center with no outgoing edges can still be a source.
+        if(p.pending.s) {
+            float carried[13]={};
+            dense::propagate(p,i,c,rows[warp],carried);
+        }
+        return;
+    }
     Tile& tile=tiles[warp];
     int e=tile.load(g,r,begin,min(C,end-begin),c);
     dense::activation_grad(p,i,c,rows[warp]);
@@ -89,11 +96,12 @@ __global__ void vjp(Geometry g,Radial r,LayerData p) {
 
 bool body32_backward(const Geometry& g,const Radial& r,const Layer& layer,
                      const float* const* x,const float* const* z,
-                     const float* const* state,float* const* dx,cudaStream_t stream,
-                     const float4* packed,int group_size,bool symmetric) {
+                     float* const* state,float* const* dx,cudaStream_t stream,
+                     const float4* packed,int group_size,bool symmetric,
+                     const Layer* pending,const float* const* adj) {
     using namespace body32_bwd;
     if(g.c!=C || !g.points || r.scale==0)return false;
-    if(g.n<1 || g.e<0 || !g.ip || (g.e && (!g.io || !g.du || !g.j || !g.grad)) ||
+    if(g.n<1 || g.e<0 || !g.ip || (g.e && (!g.du || !g.j || !g.grad)) ||
        !r.table || (uintptr_t(r.table)&15u) || (uintptr_t(packed)&15u) ||
        r.origin<1 || r.scale<0 || r.power<0 || r.power>16 ||
        !(0.f<=r.start && r.start<r.cutoff && double(r.scale)*r.cutoff<=r.origin) ||
@@ -108,11 +116,16 @@ bool body32_backward(const Geometry& g,const Radial& r,const Layer& layer,
            (a && (!layer.gate_weight[a] || !layer.gate_bias[a])))
             throw std::invalid_argument("Unexpected body32 projection or gate");
     }
-    const LayerData p{{x[0],x[1],x[2]},{z[0],z[1],z[2]},{state[0],state[1],state[2]},
+    LayerData p{{{x[0],x[1],x[2]},{z[0],z[1],z[2]},{state[0],state[1],state[2]},
                       {layer.projection[0].forward.w,layer.projection[1].forward.w,
                        layer.projection[2].forward.w},
                       {dx[0],dx[1],dx[2]},layer.gate_weight[1],layer.gate_bias[1],
-                      layer.gate_weight[2],layer.gate_bias[2],packed};
+                      layer.gate_weight[2],layer.gate_bias[2],packed}};
+    if(pending) {
+        p.pending={adj[0],adj[1],adj[2]};
+        p.channel={pending->channel[0].forward.w,pending->channel[1].forward.w,pending->channel[2].forward.w};
+        p.carried={state[0],state[1],state[2]};
+    }
     for(int a=0,count=1;a<3;++a,count*=3)
         if(cudaMemsetAsync(dx[a],0,sizeof(float)*size_t(g.n)*C*count,stream)!=cudaSuccess)
             throw std::runtime_error("Cannot initialize body32 feature adjoints");

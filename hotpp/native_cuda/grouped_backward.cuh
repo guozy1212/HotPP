@@ -128,7 +128,7 @@ __device__ __forceinline__ void accumulate_groups(Geometry g,Radial r,LayerData 
 // Each block owns G centers and 32 channels. The second half of a
 // 64-channel projection needs the same gate gradients as the first half.
 template<int Width, int G, bool Packed=false,bool Sym=false>
-__global__ void __launch_bounds__(32*G,16/G) grouped_vjp(Geometry g,Radial r,LayerData p) {
+__global__ void __launch_bounds__(32*G,16/G) grouped_vjp(Geometry g,Radial r,DataFor<Width> p) {
     constexpr int halves=Width/32;
     extern __shared__ float4 storage[];
     auto* row=reinterpret_cast<SharedRow<Width>*>(storage);
@@ -136,9 +136,18 @@ __global__ void __launch_bounds__(32*G,16/G) grouped_vjp(Geometry g,Radial r,Lay
     const int warp=threadIdx.x/32,lane=threadIdx.x&31;
     const int c=32*(blockIdx.x%halves)+lane;
     const int from=bound(g.ip[first],g.e),to=bound(g.ip[last],g.e);
-    if(to<=from)return;
-
     const int i=first+warp;
+    if(to<=from) {
+        // An empty center group may still have received feature adjoints
+        // as sources of other groups. Its residual must be updated as well.
+        if constexpr(Width==32) {
+            if(i<last && p.pending.s) {
+                float carried[13]={};
+                propagate(p,i,lane,row[warp].dz,carried);
+            }
+        }
+        return;
+    }
     if(i<last) {
         activation_grad(p,i,lane,row[warp].dz);
         if constexpr(Width==64) activation_grad(p,i,lane+32,row[warp].dz);
@@ -157,7 +166,7 @@ __global__ void __launch_bounds__(32*G,16/G) grouped_vjp(Geometry g,Radial r,Lay
 }
 
 template<int Width, int G, bool Packed=false,bool Sym=false>
-void launch_group(Geometry g,Radial r,LayerData p,cudaStream_t stream) {
+void launch_group(Geometry g,Radial r,DataFor<Width> p,cudaStream_t stream) {
     constexpr int bytes=G*sizeof(SharedRow<Width>);
     const int blocks=(Width/32)*((g.n-1)/G+1);
     grouped_vjp<Width,G,Packed,Sym><<<blocks,32*G,bytes,stream>>>(g,r,p);

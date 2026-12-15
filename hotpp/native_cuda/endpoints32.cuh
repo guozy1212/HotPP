@@ -4,8 +4,8 @@
 namespace endpoints32 {
 constexpr int C=32, Warps=4;
 
-template<bool Last,bool Reverse>
-__global__ void rows(Geometry g,Radial r,Input x,Input dy,Output out) {
+template<bool Last,bool Reverse,bool Fused=false>
+__global__ void rows(Geometry g,Radial r,Input x,Input dy,Output out,Input wt={}) {
     const int warp=threadIdx.x/C,c=threadIdx.x%C;
     const int row=blockIdx.x*Warps+warp;
     if(row>=g.n) return;
@@ -64,6 +64,12 @@ __global__ void rows(Geometry g,Radial r,Input x,Input dy,Output out) {
             }
         }
         base+=count;
+    }
+    if constexpr(Fused) {
+        static_assert(Last && Reverse);
+        __shared__ MomentChannels<C>::Row tmp[Warps];
+        MomentChannels<C>::gemm(tmp[warp],c,total,wt.s,wt.v,wt.t);
+        total[0]+=out.s[row*C+c];
     }
     if constexpr(Last==Reverse) endpoints::write<C>(out,row,c,total);
 }

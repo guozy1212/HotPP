@@ -3,6 +3,7 @@
 // Forward and reverse read the current CSR and distance directly. Neither
 // an edge-by-channel workspace nor a saved angular product is needed.
 #include "engine.h"
+#include "moment_channels.cuh"
 #include <stdexcept>
 
 namespace {
@@ -164,10 +165,10 @@ __global__ void forward(Geometry g, Radial r, Input x, Output y) {
     float scalar[S] = {}, vector[3*P] = {}, matrix[9*P] = {};
     const unsigned end = bound(g.ip[i+1], g.e);
     const unsigned begin = unsigned(bound(g.ip[i], g.e)) + part;
-    int next = begin < end ? g.io[begin] : 0;
+    int next = begin < end ? g.edge_at(begin) : 0;
     for (unsigned pos = begin; pos < end; pos += Parallel) {
         const int e = next;
-        next = g.io[min(pos+Parallel,end-1)];
+        next = g.edge_at(min(pos+Parallel,end-1));
         if (unsigned(e) >= unsigned(g.e)) continue;
         const int j = g.j[e];
         const float4 geom = g.du[e];
@@ -357,7 +358,6 @@ __global__ void backward(Geometry g, Radial r, Input x, Input dy, Output dx) {
     __shared__ float4 scratch[2][C > 32 ? C/32 : 1];
     const int row = blockIdx.x, c = threadIdx.x;
     const int *ptr = Center ? g.ip : g.jp;
-    const int *order = Center ? g.io : g.jo;
     const int begin = bound(ptr[row], g.e), end = bound(ptr[row+1], g.e);
     Features xj, total = {};
     Adjoint gi;
@@ -365,7 +365,7 @@ __global__ void backward(Geometry g, Radial r, Input x, Input dy, Output dx) {
     else xj = read_x<K, C>(x, row, c);
     int buffer = 0;
     for (int pos = begin; pos < end; ++pos) {
-        const int e = order[pos];
+        const int e = Center ? g.edge_at(pos) : g.jo[pos];
         if (unsigned(e) >= unsigned(g.e)) continue;
         const int other = Center ? g.j[e] : g.i[e];
         const float4 geom = g.du[e];
@@ -535,3 +535,11 @@ void body_tile(const Geometry& g,const Radial& r,int first,int count,
 #include "grouped_forward.cuh"
 #include "body32_forward.cuh"
 #include "body32_backward.cuh"
+
+void end_pull32(const Geometry& g,const Radial& r,const Layer& l,const float* const* x,
+                const float* grad,float* const* y,cudaStream_t stream) {
+    using namespace endpoints32;
+    const Input w{l.channel[0].forward.w,l.channel[1].forward.w,l.channel[2].forward.w};
+    rows<true,true,true><<<(g.n-1)/Warps+1,C*Warps,0,stream>>>(
+        g,r,{x[0],x[1],x[2]},{grad,nullptr,nullptr},{y[0],y[1],y[2]},w);
+}

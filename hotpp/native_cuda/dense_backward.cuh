@@ -150,6 +150,13 @@ struct LayerData {
     const float *vw, *vb, *tw, *tb;
     const float4* packed;
 };
+struct LayerData32 : LayerData {
+    Input pending{},channel{};
+    Output carried{};
+};
+template<int Width>
+using DataFor=std::conditional_t<Width==32,LayerData32,LayerData>;
+
 // Vectorize the four broadcasts of the adjoints without changing any
 // accumulations or assumptions about symmetry. One row: 13 x C FP32.
 template<int Width>
@@ -160,16 +167,56 @@ struct alignas(16) GateAdjoint {
 
 using GateGrad=GateAdjoint<C>;
 
-template<int D,int Width>
+// One warp computes dX @ W + residual for all 13 components at once.
+__device__ __forceinline__ void propagate(const LayerData32& p,int i,int c,
+                                           GateAdjoint<32>& buf,float* v) {
+    constexpr int D=32;
+    const int base=i*D+c;
+    const float* u=p.pending.v+3*i*D+c;
+    const float* t=p.pending.t+9*i*D+c;
+    buf.sv[c]=make_float4(p.pending.s[base],u[0],u[D],u[2*D]);
+    buf.lo[c]=make_float4(t[0],t[D],t[2*D],t[3*D]);
+    buf.hi[c]=make_float4(t[4*D],t[5*D],t[6*D],t[7*D]);
+    buf.last[c]=t[8*D];
+    __syncwarp(full);
+    #pragma unroll 4
+    for(int k=0;k<D;++k) {
+        const int off=k*D+c;
+        const float ws=p.channel.s[off],wv=p.channel.v[off],wt=p.channel.t[off];
+        const float4 a=buf.sv[k],b=buf.lo[k],d=buf.hi[k];
+        v[0]+=a.x*ws;
+        v[1]+=a.y*wv; v[2]+=a.z*wv; v[3]+=a.w*wv;
+        v[4]+=b.x*wt; v[5]+=b.y*wt; v[6]+=b.z*wt; v[7]+=b.w*wt;
+        v[8]+=d.x*wt; v[9]+=d.y*wt; v[10]+=d.z*wt; v[11]+=d.w*wt;
+        v[12]+=buf.last[k]*wt;
+    }
+    __syncwarp(full);
+    v[0]+=p.state.s[base];
+    p.carried.s[base]=v[0];
+    #pragma unroll
+    for(int a=0;a<3;++a) {
+        const int j=(i*3+a)*D+c;
+        v[1+a]+=p.state.v[j];
+        p.carried.v[j]=v[1+a];
+    }
+    #pragma unroll
+    for(int a=0;a<9;++a) {
+        const int j=(i*9+a)*D+c;
+        v[4+a]+=p.state.t[j];
+        p.carried.t[j]=v[4+a];
+    }
+}
+
+template<int D,int Width,bool Delayed>
 __device__ __forceinline__ void gate_grad(const float* z, const float* incoming,
                                        const float* weights, const float* bias,
-                                       int i, int c, float* out) {
+                                       int i, int c, float* out,const float* local) {
     const int base = (i*D)*Width+c;
     float values[D], grads[D], norm=0.f, dot=0.f;
     #pragma unroll
     for(int a=0;a<D;++a) {
         values[a]=z[base+a*Width];
-        grads[a]=incoming[base+a*Width];
+        grads[a]=Delayed?local[a]:incoming[base+a*Width];
         norm += values[a]*values[a];
         dot += grads[a]*values[a];
     }
@@ -181,18 +228,30 @@ __device__ __forceinline__ void gate_grad(const float* z, const float* incoming,
         out[a]=gate*grads[a]+scale*values[a];
 }
 
-template<int Width>
-__device__ __forceinline__ void activation_grad(const LayerData& p, int i, int c, GateAdjoint<Width>& out) {
+template<bool Delayed,int Width>
+__device__ __forceinline__ void activate_with_carry(const DataFor<Width>& p, int i, int c, GateAdjoint<Width>& out) {
     const int k=i*Width+c;
     const float value=p.z.s[k], s=1.f/(1.f+expf(-value));
-    const float a=p.state.s[k]*(s*(1.f+value*(1.f-s)));
+    float adj[13]={};
+    if constexpr(Delayed) propagate(p,i,c,out,adj);
+    const float a=(Delayed?adj[0]:p.state.s[k])*(s*(1.f+value*(1.f-s)));
     float v[3],t[9];
-    gate_grad<3,Width>(p.z.v,p.state.v,p.vw,p.vb,i,c,v);
-    gate_grad<9,Width>(p.z.t,p.state.t,p.tw,p.tb,i,c,t);
+    gate_grad<3,Width,Delayed>(p.z.v,p.state.v,p.vw,p.vb,i,c,v,Delayed?adj+1:nullptr);
+    gate_grad<9,Width,Delayed>(p.z.t,p.state.t,p.tw,p.tb,i,c,t,Delayed?adj+4:nullptr);
     out.sv[c]=make_float4(a,v[0],v[1],v[2]);
     out.lo[c]=make_float4(t[0],t[1],t[2],t[3]);
     out.hi[c]=make_float4(t[4],t[5],t[6],t[7]);
     out.last[c]=t[8];
+}
+template<int Width>
+__device__ __forceinline__ void activation_grad(const DataFor<Width>& p,int i,int c,GateAdjoint<Width>& out) {
+    if constexpr(Width==32) {
+        if(p.pending.s) {
+            activate_with_carry<true>(p,i,c,out);
+            return;
+        }
+    }
+    activate_with_carry<false>(p,i,c,out);
 }
 // G = dZ @ W. Each weight is used in exactly the original path order.
 // Compact plans store all paths for a (k,c) pair in one aligned vector.

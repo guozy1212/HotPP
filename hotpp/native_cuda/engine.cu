@@ -132,6 +132,22 @@ __global__ void histogram(Geometry g, Frame f, Radial grid, Geometry64 wide, con
         }
     }
 }
+// Put active geometry in center CSR order. io now maps each compact
+// slot back to its physical input edge for the final chain rule.
+__global__ void reorder_dense(Geometry g,Geometry raw) {
+    const int e=blockIdx.x*blockDim.x+threadIdx.x;
+    if(e>=g.e || raw.i[e]<0) return;
+    const int2 slot=reinterpret_cast<const int2*>(raw.grad)[e];
+    const int i=raw.i[e],j=raw.j[e];
+    const int dst=g.ip[i]+slot.x;
+    g.i[dst]=i;
+    g.j[dst]=j;
+    g.du[dst]=raw.du[e];
+    g.points[dst]=raw.points[e];
+    g.io[dst]=e;
+    g.jo[g.jp[j]+slot.y]=dst;
+}
+
 __global__ void reorder(Geometry g) {
     const int e=blockIdx.x*blockDim.x+threadIdx.x;
     if (e >= g.e || g.i[e] < 0) return;
@@ -169,7 +185,7 @@ __global__ void build_columns(Geometry g) {
             const int pos=base+t+z*B;
             edges[z]=-1;
             if(pos>=stop)continue;
-            const int e=g.io[pos];
+            const int e=g.edge_at(pos);
             const int j=g.j[e];
             int h=(unsigned(j)*0x9e3779b9u)>>(32-HashBits);
             for(;;) {
@@ -219,6 +235,65 @@ __device__ T warp_sum(T v) {
     #pragma unroll
     for(int d=16;d;d>>=1) v+=__shfl_down_sync(0xffffffff,v,d);
     return v;
+}
+// A warp consumes the three terminal moments, evaluates both scalar
+// layers and returns their pullbacks in the same three slots.
+inline bool supported_head32(const Pair& end,const Pair& read) {
+    const auto& a=end.forward;
+    const auto& b=end.reverse;
+    return channels64::ready<32>(read) && !read.reverse.bias && !b.bias &&
+           a.w && b.w && a.k==96 && a.n==32 && b.k==32 && b.n==96 && !a.hi && !b.hi;
+}
+template<class T>
+__global__ void head32(Potential p,Frame f,int n,Pair end,float* paths,float* state,bool back) {
+    constexpr int C=32;
+    const int i=(blockIdx.x*blockDim.x+threadIdx.x)/C,c=threadIdx.x%C;
+    if(i>=n)return;
+    float* src=paths+i*3*C+c;
+    float v=0.f;
+    #pragma unroll
+    for(int a=0;a<3;++a) {
+        const float x=src[a*C];
+        #pragma unroll 8
+        for(int k=0;k<C;++k)
+            v=__fmaf_rn(__shfl_sync(0xffffffff,x,k),end.reverse.w[(a*C+k)*C+c],v);
+    }
+    if(end.forward.bias)v+=end.forward.bias[c];
+    const float z=1.f/(1.f+expf(-v));
+    const float h=__fmaf_rn(v,z,state[i*C+c]);
+    float hidden=0.f;
+    #pragma unroll 8
+    for(int k=0;k<C;++k)
+        hidden=__fmaf_rn(__shfl_sync(0xffffffff,h,k),p.readout.reverse.w[k*C+c],hidden);
+    if(p.readout.forward.bias) hidden+=p.readout.forward.bias[c];
+    const T x=hidden,w=p.last[c],gate=T(1)/(T(1)+exp(-x));
+    if(f.energy) {
+        const T sum=warp_sum(w*(x*gate));
+        if(c==0) {
+            T site;
+            if constexpr(std::is_same_v<T,float>)
+                site=__fadd_rn(__fmul_rn(sum+p.bias,p.stddev),p.mean);
+            else site=(sum+p.bias)*p.stddev+p.mean;
+            atomicAdd(f.energy,double(site+p.ground[f.species[i]]));
+        }
+    }
+    if(!back)return;
+    const float grad=p.stddev*w*gate*(1.f+x*(1.f-gate));
+    float ds=0.f;
+    #pragma unroll 8
+    for(int k=0;k<C;++k)
+        ds=__fmaf_rn(__shfl_sync(0xffffffff,grad,k),p.readout.forward.w[k*C+c],ds);
+    state[i*C+c]=ds;
+    const float dv=ds*(z*(1.f+v*(1.f-z)));
+    float total[3]={};
+    #pragma unroll 8
+    for(int k=0;k<C;++k) {
+        const float dh=__shfl_sync(0xffffffff,dv,k);
+        #pragma unroll
+        for(int a=0;a<3;++a) total[a]=__fmaf_rn(dh,end.forward.w[(k*3+a)*C+c],total[a]);
+    }
+    #pragma unroll
+    for(int a=0;a<3;++a) src[a*C]=total[a];
 }
 // Finish the scalar MLP and seed its derivative in the same pass.
 // Compensated plans use double here to limit amplification by stddev.
@@ -291,13 +366,15 @@ __device__ __forceinline__ double sum_warp(double value) {
     return value;
 }
 template<bool strain>
-__global__ void chain(Geometry g, Frame f, double* virial, Geometry64 wide) {
+__global__ void chain(Geometry g, Frame f, double* virial, Geometry64 wide,
+                      const int* original) {
     const int e=blockIdx.x*blockDim.x+threadIdx.x;
     double tensor[9]={};
-    if (e<g.e && g.i[e]>=0) {
+    if (e<g.e && (original ? e<g.ip[g.n] : g.i[e]>=0)) {
+        const int physical=original ? original[e] : e;
         // Features use internal ranks. Positions, forces and virials always
         // use the original endpoints of this physical edge.
-        const int i=f.src[e],j=f.dst[e];
+        const int i=f.src[physical],j=f.dst[physical];
         float4 u=g.du[e], a=g.grad[e];
         const float dot=u.x*a.x+u.y*a.y+u.z*a.z;
         float dr[3] = {(a.x-dot*u.x)/u.w+a.w*u.x,
@@ -307,8 +384,8 @@ __global__ void chain(Geometry g, Frame f, double* virial, Geometry64 wide) {
             #pragma unroll
             for (int q=0;q<3;q++) {
                 const double r=wide.positions ?
-                    wide.positions[3*j+q]+wide.offsets[3*e+q]-wide.positions[3*i+q] :
-                    double(f.positions[3*j+q]+f.offsets[3*e+q]-f.positions[3*i+q]);
+                    wide.positions[3*j+q]+wide.offsets[3*physical+q]-wide.positions[3*i+q] :
+                    double(f.positions[3*j+q]+f.offsets[3*physical+q]-f.positions[3*i+q]);
                 #pragma unroll
                 for (int k=0;k<3;k++) tensor[q*3+k]=-r*dr[k];
             }
@@ -559,18 +636,35 @@ struct Launch {
             permute<<<blocks(n),B,0,s>>>(n,sorted_rows,rank,f.species,sorted);
             f.species=sorted;
         }
+        // Before the first forward pass the 13*N*C input bank is free,
+        // including on a rolling tape. Stage the histogram output here.
+        // The integer slots in grad remain live through the reorder.
+        Geometry raw=g;
+        const int* original=nullptr;
+        constexpr size_t edge_bytes=sizeof(float4)+sizeof(RadialPoint)+2*sizeof(int);
+        if(compact && c==32 && p.count>2 && g.e>0 &&
+           size_t(g.e)*edge_bytes<=size_t(13)*n*c*sizeof(float)) {
+            raw.du=reinterpret_cast<float4*>(tape[1].x[0]);
+            raw.points=reinterpret_cast<RadialPoint*>(raw.du+g.e);
+            raw.i=reinterpret_cast<int*>(raw.points+g.e);
+            raw.j=raw.i+g.e;
+            original=g.io;
+        }
         auto geometry=[&](auto shared) {
             constexpr bool reuse=decltype(shared)::value;
             const Radial r=p.layers[0].radial;
-            if(wide.positions) histogram<reuse,true><<<blocks(g.e),B,0,s>>>(g,f,r,wide,rank);
-            else histogram<reuse,false><<<blocks(g.e),B,0,s>>>(g,f,r,wide,rank);
+            if(wide.positions) histogram<reuse,true><<<blocks(g.e),B,0,s>>>(raw,f,r,wide,rank);
+            else histogram<reuse,false><<<blocks(g.e),B,0,s>>>(raw,f,r,wide,rank);
         };
         if(packed) geometry(std::true_type{});
         else geometry(std::false_type{});
         for (int* counts : {g.ip,g.jp}) {
             check(cub::DeviceScan::ExclusiveSum(scan,scan_size,counts,counts,n+1,s));
         }
-        reorder<<<blocks(g.e),B,0,s>>>(g);
+        if(original) {
+            reorder_dense<<<blocks(g.e),B,0,s>>>(g,raw);
+            g.io=nullptr;
+        } else reorder<<<blocks(g.e),B,0,s>>>(g);
         embed<<<blocks(n*c),B,0,s>>>(n,c,p.elements,f.species,p.embedding,state[0]);
 
         // Rank arrays are [atom, component, path, channel]. Only body blocks
@@ -585,6 +679,14 @@ struct Launch {
             g.points && g.e>0 && n<=INT32_MAX/(9*c) &&
             (c==32 ? start_channels::supported<32>(p.layers[0],p.layers[1]) :
                      start_channels::supported<64>(p.layers[0],p.layers[1]));
+        auto channel_ok=[](const Layer& b) {
+            for(int q=0;q<3;++q)
+                if(!channels64::ready<32>(b.channel[q]) || b.channel[q].reverse.bias) return false;
+            return true;
+        };
+        const bool carry=compact && derivatives && c==32 && !retained && p.count>=4 && g.points && g.e;
+        const Pair& ep=p.layers[p.count-1].projection[0];
+        const bool fused_head=compact && c==32 && p.count>2 && supported_head32(ep,p.readout);
         auto pass = [&](int l, bool back, bool save=true, bool tail=false) {
             // A reconstructed prefix only keeps the last K projections.
             // For its last layer we need z but never the next residual.
@@ -609,11 +711,13 @@ struct Launch {
                 separate[1]=paths+4*nc;
                 separate[2]=paths+7*nc;
             }
-            // The terminal pullback reads just its own row of x, then
-            // replaces it with dx. All subsequent body pullbacks can
-            // reuse those same three ranks for their gradients.
+            // A deferred channel pullback reads dx of layer l+1 from
+            // x[l+2]. Keep that bank alive while zeroing and accumulating
+            // dx of layer l in the now-dead x[l+1]. Rolling tapes cannot
+            // guarantee three distinct inputs and retain their own schedule.
             float** end_dx=compact?tape.back().x:separate;
-            if(compact && retained && kind==1) end_dx=tape[l+1].x;
+            if(compact && (retained || carry) && kind==1) end_dx=tape[l+1].x;
+            const bool pending=back && carry && kind==1 && l+2<p.count && channel_ok(p.layers[l+1]);
             float** dx=kind==2 ? end_dx : a.z;
             float* y[3]={paths,nullptr,nullptr};
             if(compact && kind==0) {
@@ -681,6 +785,7 @@ struct Launch {
                     return;
                 }
                 message_forward(g,radial,kind,a.x,y,s);
+                if(fused_head && kind==2) return;
                 if(!kind && fuse_start) {
                     if(c==32) start_channels::run<32,false>(n,b,p.layers[1],y,save?a.z:nullptr,state,nullptr,s);
                     else start_channels::run<64,false>(n,b,p.layers[1],y,save?a.z:nullptr,state,nullptr,s);
@@ -693,7 +798,9 @@ struct Launch {
             const float4* weights=projection_weights.empty()?nullptr:projection_weights[l];
             const bool fused=back && kind==1 && (c==32 ?
                 compact && body32_backward(g,radial,b,a.x,a.z,state,end_dx,s,
-                                           weights,group_size,fuse_start && l==1) :
+                                           weights,group_size,fuse_start && l==1,
+                                           pending ? &p.layers[l+1] : nullptr,
+                                           pending ? tape[l+2].x : nullptr) :
                 body64_backward(g,radial,b,a.x,a.z,state,end_dx,s,weights,group_size,fuse_start && l==1));
             if (back && kind==1 && compact && !fused)
                 throw std::runtime_error("Compact body requires a fused message VJP");
@@ -708,13 +815,23 @@ struct Launch {
                 return;
             }
             if(!fused) {
-                for(int q=0;q<outputs;++q) {
+                for(int q=0;q<outputs && !(fused_head && kind==2);++q) {
                     const int d=components[q];
                     if(kind==0 && channels64::start_grad(b,q,n,a.z[q],state[q],y[q],s))
                         continue;
                     activate(s,n,c,d,a.z[q],nullptr,b.gate_weight[q],b.gate_bias[q],
                              state[q],a.z[q]);
                     matrices.apply(h,s,b.projection[q].reverse,n*d,a.z[q],y[q],false);
+                }
+                if(kind==2 && c==32 && compact && !retained && p.count>2 &&
+                   g.points && channel_ok(b)) {
+                    // paths aliases state[1]. Keep it alive until every edge has
+                    // read the scalar gradients. Instead, write the new vector
+                    // gradient over the terminal vector input, dead by source.
+                    float* dst[]={state[0],a.x[1],state[2]};
+                    end_pull32(g,radial,b,a.x,y[0],dst,s);
+                    std::swap(state[1],a.x[1]);
+                    return;
                 }
                 message_backward(g,radial,kind,a.x,y,dx,s);
             }
@@ -725,6 +842,9 @@ struct Launch {
                 else start_channels::run<64,true>(n,p.layers[0],b,tape[1].x,tape[0].z,state,dx,s);
                 return;
             }
+            // Defer the channel transform to the next reverse center pass.
+            // Its input is live until then. Its output is the gate input.
+            if(carry && kind==1 && l>1 && channel_ok(b))return;
             if(kind && !channels64::channels(b,n,kind,true,dx,state,s))
                 for(int q=0;q<3;q++)
                     matrices.apply(h,s,b.channel[q].reverse,n*components[q],dx[q],state[q],kind!=2 || !q);
@@ -733,7 +853,10 @@ struct Launch {
         // Readout never needs the host-only layer descriptors.
         Potential head=p;
         head.layers=nullptr;
-        if(compact && c==64 && p.count>2 && channels64::ready<64>(p.readout)) {
+        if(fused_head) {
+            if(tensor_cores) head32<double><<<blocks(n*32),B,0,s>>>(head,f,n,ep,paths,state[0],derivatives);
+            else head32<float><<<blocks(n*32),B,0,s>>>(head,f,n,ep,paths,state[0],derivatives);
+        } else if(compact && c==64 && p.count>2 && channels64::ready<64>(p.readout)) {
             readout64<<<blocks(n*32),B,0,s>>>(head,f,n,state[0],paths,derivatives);
         } else {
             matrices.apply(h,s,p.readout.forward,n,state[0],paths,false);
@@ -741,7 +864,7 @@ struct Launch {
             else readout<float><<<blocks(n*32),B,0,s>>>(head,f,n,paths,derivatives);
         }
         if(derivatives) {
-            matrices.apply(h,s,p.readout.reverse,n,paths,state[0],false);
+            if(!fused_head) matrices.apply(h,s,p.readout.reverse,n,paths,state[0],false);
             pass(p.count-1,true);
             if(group_size) {
                 const int groups=(n-1)/group_size+1;
@@ -774,10 +897,10 @@ struct Launch {
                 if(l) std::swap(tape[l].z,tape[l+1].x);
             }
             if(f.scaling) {
-                chain<true><<<blocks(g.e),B,0,s>>>(g,f,virial,wide);
+                chain<true><<<blocks(g.e),B,0,s>>>(g,f,virial,wide,original);
                 finish<<<1,9*32,0,s>>>(f,virial,blocks(g.e));
             } else {
-                chain<false><<<blocks(g.e),B,0,s>>>(g,f,nullptr,wide);
+                chain<false><<<blocks(g.e),B,0,s>>>(g,f,nullptr,wide,original);
             }
         }
         check(cudaGetLastError());

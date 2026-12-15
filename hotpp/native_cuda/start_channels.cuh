@@ -1,4 +1,5 @@
 #pragma once
+#include "moment_channels.cuh"
 // One 32- or 64-thread group owns an atom across the Start projection, activation and
 // next channel product. The scalar, vector and symmetric tensor occupy
 // 1+3+6 components between the two products, in both directions.
@@ -13,31 +14,7 @@ struct Args { Job job[3]; };
 template<int C>
 struct Operators {
     static constexpr int W=C==32?4:1;
-    struct Row { float s[C]; float4 a[C],b[C]; float d[C]; };
-    template<bool Second>
-    static __device__ __forceinline__ void gemm(Row& row,const Args& p,int c,float* v) {
-        const auto &s=p.job[0],&u=p.job[1],&t=p.job[2];
-        row.s[c]=v[0];
-        row.a[c]=make_float4(v[1],v[2],v[3],v[4]);
-        row.b[c]=make_float4(v[5],v[6],v[7],v[8]);
-        row.d[c]=v[9];
-        if constexpr(C==32) __syncwarp(); else __syncthreads();
-        #pragma unroll
-        for(int i=0;i<10;++i)v[i]=0.f;
-        #pragma unroll 4
-        for(int k=0;k<C;++k) {
-            const int pos=k*C+c;
-            const float w0=(Second?s.next:s.w)[pos];
-            const float w1=(Second?u.next:u.w)[pos];
-            const float w2=(Second?t.next:t.w)[pos];
-            const auto a=row.a[k],b=row.b[k];
-            v[0]+=row.s[k]*w0;
-            v[1]+=a.x*w1; v[2]+=a.y*w1; v[3]+=a.z*w1;
-            v[4]+=a.w*w2; v[5]+=b.x*w2; v[6]+=b.y*w2;
-            v[7]+=b.z*w2; v[8]+=b.w*w2; v[9]+=row.d[k]*w2;
-        }
-        if constexpr(C==32) __syncwarp(); else __syncthreads();
-    }
+    using Row=typename MomentChannels<C>::Row;
     template<bool Back,int P>
     static __device__ __forceinline__ void load(float *v,const Job& j,int i,int c) {
         #pragma unroll
@@ -114,11 +91,11 @@ __global__ void chain(int n,Args p) {
     Op::template load<Back,1>(v+0,p.job[0],i,c);
     Op::template load<Back,3>(v+1,p.job[1],i,c);
     Op::template load<Back,9>(v+4,p.job[2],i,c);
-    Op::template gemm<false>(rows[warp],p,c,v);
+    MomentChannels<C>::gemm(rows[warp],c,v,p.job[0].w,p.job[1].w,p.job[2].w);
     Op::template gate<Back,1>(v+0,p.job[0],i,c);
     Op::template gate<Back,3>(v+1,p.job[1],i,c);
     Op::template gate<Back,9>(v+4,p.job[2],i,c);
-    Op::template gemm<true>(rows[warp],p,c,v);
+    MomentChannels<C>::gemm(rows[warp],c,v,p.job[0].next,p.job[1].next,p.job[2].next);
     Op::template store<Back,1>(v+0,p.job[0],i,c);
     Op::template store<Back,3>(v+1,p.job[1],i,c);
     Op::template store<Back,9>(v+4,p.job[2],i,c);

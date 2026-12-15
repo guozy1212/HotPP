@@ -16,6 +16,11 @@ struct Geometry {
     static constexpr int centers=8, segment_bits=10, segment=1<<segment_bits;
     int2 *ranges=nullptr, *members=nullptr;
     int *groups=nullptr;
+
+    // A null center permutation means geometry is already in CSR order.
+    __device__ __forceinline__ int edge_at(int pos) const {
+        return io ? io[pos] : pos;
+    }
 };
 struct Radial {
     const float *table;

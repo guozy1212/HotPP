@@ -72,7 +72,8 @@ def library(arch):
                                 "dense_backward.cuh", "dense_forward.cuh",
                                 "grouped_backward.cuh", "grouped_forward.cuh",
                                 "projection.cuh", "endpoints.cuh", "channels64.cuh",
-                                "endpoints32.cuh", "start_channels.cuh", "body32_forward.cuh",
+                                "endpoints32.cuh", "moment_channels.cuh", "start_channels.cuh",
+                                "body32_forward.cuh",
                                 "body32_tensor.cuh", "body64_tensor.cuh", "body32_backward.cuh")]
     args = [nvcc, "-O3", "-std=c++17", f"-arch=sm_{arch}", "-Xcompiler=-fPIC",
             "--shared", *(str(p) for p in files[:3]), "-lcublas"]

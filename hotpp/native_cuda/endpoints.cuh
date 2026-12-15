@@ -18,7 +18,7 @@ __device__ __forceinline__ Edge load(const Geometry& g,const Radial& r,int pos,i
     a.e=-1;
     a.other=-1;
     if(pos<stop) {
-        const int e=BySource ? g.jo[pos] : g.io[pos];
+        const int e=BySource ? g.jo[pos] : g.edge_at(pos);
         if(unsigned(e)<unsigned(g.e)) {
             a.e=e;
             const int j=BySource ? g.i[e] : g.j[e];
