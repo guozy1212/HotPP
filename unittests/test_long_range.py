@@ -60,8 +60,10 @@ def fresh(data):
     return {key: value.detach().clone() for key, value in data.items()}
 
 
-@pytest.mark.parametrize("method", ["ewald", "pme"])
-@pytest.mark.parametrize("targets", [("charge",), ("dipole",), ("charge", "dipole")])
+@pytest.mark.parametrize("method,targets", [
+    (method, targets) for method in ("ewald", "pme")
+    for targets in (("charge",), ("dipole",), ("charge", "dipole"))
+] + [("pme", ("charge", "dipole", "quadrupole"))])
 def test_model_energy_force_strain_training_and_roundtrip(method, targets):
     model, data = build(method, targets), batch()
     props = ["energy", "forces", "virial", "stress", "site_energy"]

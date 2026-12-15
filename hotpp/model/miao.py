@@ -251,6 +251,10 @@ class MiaoNet(AtomicModule):
         if multipoles != bool(lr_method) or (multipoles and "site_energy" not in target_way):
             raise ValueError("Long-range energy requires multipole targets and an Ewald/PME method")
         self.lr_model = None
+        if "quadrupole" in target_way and (
+            lr_method != "pme" or "charge" not in target_way or "dipole_pme" not in target_way
+        ):
+            raise ValueError("Quadrupoles require PME with both charge and dipole")
         if lr_method == "ewald":
             self.lr_model = Ewald(
                     dl=1.0,
@@ -286,6 +290,15 @@ class MiaoNet(AtomicModule):
 
         charge = output_tensors.get("charge")
         dipole = output_tensors.get("dipole_pme")
+        if "quadrupole_p" in batch_data:
+            batch_data.pop("quadrupole_p")
+        if "quadrupole" in output_tensors:
+            moment = output_tensors["quadrupole"]
+            trace = moment.diagonal(dim1=-2, dim2=-1).sum(-1)
+            eye = torch.eye(3, device=moment.device, dtype=moment.dtype)
+            moment = moment - trace[:, None, None] * eye / 3
+            output_tensors["quadrupole"] = moment
+            batch_data["quadrupole_p"] = moment
         if "charge_p" in batch_data:
             batch_data.pop("charge_p")
         if "dipole_pme_p" in batch_data:

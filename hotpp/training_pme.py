@@ -91,6 +91,8 @@ class PMETrainingRuntime:
     def __init__(self, model, properties, loss_calculator, mode='functional', compile_mode='default', **unused):
         self.model = training_layout(model)
         main = self.model.models['main'] if hasattr(self.model, 'models') else self.model
+        if 'quadrupole' in main.target_way:
+            raise ValueError("Split PME training omits quadrupoles. Use mode=layout or mode=flash for CDQ-PME.")
         part = BatchedLongRange(main.lr_model)
         main.lr_model = None
         self.long_range = [part]

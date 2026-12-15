@@ -10,6 +10,7 @@ import torch
 from torch import nn
 
 from .model.ewald import Ewald
+from .model import quadrupole
 from .model.pme import DifferentiablePME, InterpolationMethod
 from .model.electrostatics import cell_geometry, coulomb_green, charge_self_energy, dipole_self_energy
 
@@ -143,11 +144,11 @@ class PreparedPME(nn.Module):
         k2 = waves.square().sum(-1)
         return inverse, volume, coulomb_green(k2, self.alpha) * self.influence
 
-    def _density(self, positions, q, d, inverse):
+    def _density(self, positions, q, d, inverse, Q=None):
         relative = self.grid_size * (positions @ inverse)
         index = (torch.floor(relative) if self.order % 2 == 0 else torch.round(relative)).long()
         offsets = relative - (index + .5 if self.order % 2 == 0 else index)
-        weights, gradients = self.interpolator._compute_1d_weights(offsets, int(d is not None))
+        weights, gradients = self.interpolator._compute_1d_weights(offsets, int(d is not None or Q is not None))
         sx, sy, sz = self.shifts.unbind(0)
         wx, wy, wz = weights[sx, :, 0], weights[sy, :, 1], weights[sz, :, 2]
         values = wx * wy * wz * q if q is not None else torch.zeros_like(wx)
@@ -156,6 +157,11 @@ class PreparedPME(nn.Module):
             values = (values + fractional[:, 0] * gradients[sx, :, 0] * wy * wz
                       + fractional[:, 1] * wx * gradients[sy, :, 1] * wz
                       + fractional[:, 2] * wx * wy * gradients[sz, :, 2])
+        if Q is not None:
+            values = values + quadrupole.assign(
+                Q, inverse, self.grid_size, self.shifts, weights, gradients,
+                quadrupole.hessian_weights(offsets, self.order),
+            )
         shift = 1 - (self.order + 1) // 2
         ix = (index[:, 0] + sx[:, None] + shift) % self.shape[0]
         iy = (index[:, 1] + sy[:, None] + shift) % self.shape[1]
@@ -168,20 +174,27 @@ class PreparedPME(nn.Module):
         positions = batch["coordinate"]
         q, d = batch.get("charge_p"), batch.get("dipole_pme_p")
         if self.optimized:
-            density = self._density(positions, q, d, inverse)
+            density = self._density(positions, q, d, inverse, batch.get("quadrupole_p"))
         else:
             density = positions.new_zeros(self.shape)
-            for field in (q, d):
+            for field in (q, d, batch.get("quadrupole_p")):
                 if field is not None:
-                    self.interpolator.compute_weights(positions, inverse, int(field.ndim == 2))
+                    self.interpolator.compute_weights(positions, inverse, field.ndim - 1)
                     contribution = positions.new_zeros(self.shape)
                     if field.ndim == 1:
                         values = self.interpolator._scalar_assignment_values(field)
                         self.interpolator._add_mesh_contribution(contribution, values)
-                    else:
+                    elif field.ndim == 2:
                         for axis in range(3):
                             values = self.interpolator._dipole_assignment_values(field, inverse, axis)
                             self.interpolator._add_mesh_contribution(contribution, values)
+                    else:
+                        values = quadrupole.assign(
+                            field, inverse, self.grid_size, self.interpolator.shifts,
+                            self.interpolator.interpolation_weights,
+                            self.interpolator.interpolation_weights_grad, self.interpolator.hess,
+                        )
+                        self.interpolator._add_mesh_contribution(contribution, values)
                     density = density + contribution
         spectrum = torch.fft.rfftn(density, dim=(0, 1, 2))
         if self.optimized:
@@ -194,6 +207,8 @@ class PreparedPME(nn.Module):
                 energy = energy + charge_self_energy(native_sum(q.square()), self.alpha)
             if d is not None:
                 energy = energy + dipole_self_energy(native_sum(d.square()), self.alpha)
+            if "quadrupole_p" in batch:
+                energy = energy + quadrupole.self_energy(native_sum(batch["quadrupole_p"].square()), self.alpha)
         return (energy * self.norm_factor).reshape(1)
 
 

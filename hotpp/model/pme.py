@@ -14,6 +14,10 @@ Licensed under the BSD 3-Clause License. See THIRD_PARTY_NOTICES.md.
 import torch
 import torch.fft
 from typing import Optional, Sequence, Tuple
+
+from . import quadrupole
+
+
 def _next_smooth_size(n: int, primes: Tuple[int, ...] = (2, 3, 5)) -> int:
     """Return the smallest prime-smooth integer >= n."""
     n = max(1, int(n))
@@ -280,6 +284,8 @@ class InterpolationMethod():
         self.interpolation_weights, self.interpolation_weights_grad = self._compute_1d_weights(
             offsets, derivative_order
         )
+        if derivative_order == 2:
+            self.hess = quadrupole.hessian_weights(offsets, self.interpolation_order)
         # print("################", self.interpolation_weights_grad)
         indices_to_interpolate = torch.stack(
             [
@@ -353,8 +359,14 @@ class InterpolationMethod():
             for axis in range(3):
                 values = self._dipole_assignment_values(particle_weights, icell, axis)
                 self._add_mesh_contribution(rho_mesh, values)
+        elif particle_weights.ndim == 3 and particle_weights.shape[-2:] == (3, 3):
+            values = quadrupole.assign(
+                particle_weights, icell, self.grid_size, self.shifts,
+                self.interpolation_weights, self.interpolation_weights_grad, self.hess,
+            )
+            self._add_mesh_contribution(rho_mesh, values)
         else:
-            raise ValueError("particle_weights must have shape [N] or [N, 3].")
+            raise ValueError("particle_weights must have shape [N], [N, 3] or [N, 3, 3].")
 
         return rho_mesh # [nx, ny, nz]
 
@@ -522,7 +534,9 @@ class DifferentiablePME(torch.nn.Module):
             return 0
         if rank == 2:
             return 1
-        raise ValueError("multipole must have shape [N] or [N, 3].")
+        if rank == 3 and multipole.shape[-2:] == (3, 3):
+            return 2
+        raise ValueError("Invalid multipole dimensions")
 
     def _deposit_multipole_to_mesh(self, positions: torch.Tensor, multipole: torch.Tensor) -> torch.Tensor:
         derivative_order = self._multipole_derivative_order(multipole)
@@ -541,6 +555,8 @@ class DifferentiablePME(torch.nn.Module):
             return self._compute_self_E_q(values)
         if field_name == "dipole_pme_p":
             return self._compute_self_E_d(values)
+        if field_name == "quadrupole_p":
+            return quadrupole.self_energy(values.square().sum(), self.alpha)
         raise ValueError(f"Unsupported PME multipole field: {field_name}")
 
     def _empty_density_mesh(self, positions: torch.Tensor) -> torch.Tensor:
@@ -554,7 +570,7 @@ class DifferentiablePME(torch.nn.Module):
         density = None
         self_energy = positions.new_zeros(())
 
-        for field_name in ("charge_p", "dipole_pme_p"):
+        for field_name in ("charge_p", "dipole_pme_p", "quadrupole_p"):
             if field_name not in batch_data:
                 continue
             values = batch_data[field_name][atom_slice]

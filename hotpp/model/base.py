@@ -50,6 +50,8 @@ class AtomicModule(nn.Module):
             batch_data["charge_p"] = output_tensors["charge"]
         if "dipole_pme" in output_tensors:
             batch_data["dipole_pme_p"] = output_tensors["dipole_pme"]
+        if "quadrupole" in output_tensors:
+            batch_data["quadrupole_p"] = output_tensors["quadrupole"]
         if "energy_lr" in output_tensors:
             batch_data["energy_lr"] = output_tensors["energy_lr"]
         #######################################
@@ -206,6 +208,8 @@ class MultiAtomicModule(AtomicModule):
             output_tensors['charge'] = torch.zeros((n_atoms), dtype=batch_data['coordinate'].dtype, device=device)
         if 'dipole_pme' in self.target_way:
             output_tensors['dipole_pme'] = torch.zeros((n_atoms, n_dim), dtype=batch_data['coordinate'].dtype, device=device)
+        if 'quadrupole' in self.target_way:
+            output_tensors['quadrupole'] = batch_data['coordinate'].new_zeros((n_atoms, n_dim, n_dim))
         #######################################
 
         if "direct_forces" in self.target_way:

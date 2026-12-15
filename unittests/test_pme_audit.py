@@ -14,10 +14,16 @@ def full_reciprocal(data, alpha, norm, background=False):
     k = 2*torch.pi*torch.linalg.solve(cell, indices.T).T
     k2 = k.square().sum(1)
     q, d = data['charge_p'], data['dipole_pme_p']
-    structure = ((q[:,None]+1j*(d@k.T))*torch.exp(1j*(r@k.T))).sum(0)
+    amplitude = q[:, None] + 1j * (d @ k.T)
+    if 'quadrupole_p' in data:
+        Q = data['quadrupole_p']
+        amplitude = amplitude - .5 * torch.einsum('ka,nab,kb->nk', k, Q, k)
+    structure = (amplitude * torch.exp(1j * (r @ k.T))).sum(0)
     volume = torch.linalg.det(cell).abs()
     energy = 2*torch.pi/volume*(torch.exp(-k2/(4*alpha**2))/k2*structure.abs().square()).sum()
     energy = energy-alpha/torch.pi**.5*q.square().sum()-2*alpha**3/(3*torch.pi**.5)*d.square().sum()
+    if 'quadrupole_p' in data:
+        energy = energy - 2 * alpha**5 * Q.square().sum() / (5 * torch.pi**.5)
     if background:
         energy = energy-torch.pi*q.sum().square()/(2*alpha**2*volume)
     return norm*energy

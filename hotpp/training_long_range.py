@@ -9,6 +9,7 @@ from collections import OrderedDict, defaultdict
 import torch
 from torch import nn
 from hotpp.model.ewald import Ewald
+from hotpp.model import quadrupole
 from hotpp.model.pme import DifferentiablePME, compute_mesh_size, InterpolationMethod
 from hotpp.model.electrostatics import cell_geometry, coulomb_green, charge_self_energy, dipole_self_energy
 
@@ -45,15 +46,15 @@ class Mesh(nn.Module):
         # Only the dimensions are consumed. No dense mesh allocation is needed.
         batch['_pme_shape'] = self.grid.new_empty(()).expand(self.shape)
 
-    def forward(self, positions, cell, atom_batch, q, d, alpha, norm, self_interaction):
+    def forward(self, positions, cell, atom_batch, q, d, alpha, norm, self_interaction, Q=None):
         return pme_energy(positions, cell, atom_batch, q, d, alpha, norm,
                           self_interaction, self.grid, self.shifts, self.frequencies,
                           self.influence, self.multiplicity, self.shape, self.interpolator,
-                          flash=self.flash)
+                          flash=self.flash, Q=Q)
 
 
 def pme_energy(positions, cell, atom_batch, q, d, alpha, norm, self_interaction,
-               grid, shifts, frequencies, influence, multiplicity, shape, interpolator, flash=False):
+               grid, shifts, frequencies, influence, multiplicity, shape, interpolator, flash=False, Q=None):
         """One mesh group; all variable mesh dimensions enter as tensor inputs."""
         order = interpolator.interpolation_order
         size = math.prod(shape)
@@ -62,7 +63,7 @@ def pme_energy(positions, cell, atom_batch, q, d, alpha, norm, self_interaction,
         relative = torch.bmm(positions[:, None, :], per_atom_inverse).squeeze(1) * grid
         index = (torch.floor(relative) if order % 2 == 0 else torch.round(relative)).long()
         offsets = relative - (index+.5 if order % 2 == 0 else index)
-        weights, gradients = interpolator._compute_1d_weights(offsets, int(d is not None))
+        weights, gradients = interpolator._compute_1d_weights(offsets, int(d is not None or Q is not None))
         sx, sy, sz = shifts.unbind(0)
         wx, wy, wz = weights[sx,:,0], weights[sy,:,1], weights[sz,:,2]
         values = wx*wy*wz*q if q is not None else torch.zeros_like(wx)
@@ -71,6 +72,11 @@ def pme_energy(positions, cell, atom_batch, q, d, alpha, norm, self_interaction,
             values = (values + fractional[:,0]*gradients[sx,:,0]*wy*wz
                       + fractional[:,1]*wx*gradients[sy,:,1]*wz
                       + fractional[:,2]*wx*wy*gradients[sz,:,2])
+        if Q is not None:
+            values = values + quadrupole.assign(
+                Q, per_atom_inverse, grid, shifts, weights, gradients,
+                quadrupole.hessian_weights(offsets, order),
+            )
         shift = 1-(order+1)//2
         ix = (index[:,0]+sx[:,None]+shift) % shape[0]
         iy = (index[:,1]+sy[:,None]+shift) % shape[1]
@@ -91,6 +97,9 @@ def pme_energy(positions, cell, atom_batch, q, d, alpha, norm, self_interaction,
                 energy = energy + charge_self_energy(torch.zeros_like(energy).index_add(0, atom_batch, q.square().double()), alpha)
             if d is not None:
                 energy = energy + dipole_self_energy(torch.zeros_like(energy).index_add(0, atom_batch, d.square().sum(-1).double()), alpha)
+            if Q is not None:
+                sq = torch.zeros_like(energy).index_add(0, atom_batch, Q.square().sum((-2, -1)).double())
+                energy = energy + quadrupole.self_energy(sq, alpha)
         return energy*norm
 
 
@@ -163,18 +172,20 @@ class BatchedLongRange(nn.Module):
     def forward(self, data):
         positions, cell = data['coordinate'], data['cell']
         q, d = data.get('charge_p'), data.get('dipole_pme_p')
+        Q = data.get("quadrupole_p")
         if '_pme_shape' in data:
             return pme_energy(positions, cell, data['batch'], q, d,
                 self.source.alpha, self.source.norm_factor, self.source.self_interaction,
                 data['_pme_grid'], data['_pme_shifts'], data['_pme_frequencies'],
                 data['_pme_influence'], data['_pme_multiplicity'],
-                data['_pme_shape'].shape, self.interpolator, flash=self.flash)
+                data['_pme_shape'].shape, self.interpolator, flash=self.flash, Q=Q)
         if self.plan is None: raise RuntimeError('prepare(batch) before derivatives')
         if type(self.source) is DifferentiablePME:
             total = torch.zeros(cell.shape[0],device=positions.device,dtype=torch.float64)
             for mesh, ids, atom_ids, local_batch in self.plan[1]:
                 values = mesh(positions[atom_ids],cell[ids],local_batch,None if q is None else q[atom_ids],
-                              None if d is None else d[atom_ids],self.source.alpha,self.source.norm_factor,self.source.self_interaction)
+                              None if d is None else d[atom_ids],self.source.alpha,self.source.norm_factor,self.source.self_interaction,
+                              Q=None if Q is None else Q[atom_ids])
                 total = total.index_add(0,ids,values)
             return total
         indices, slots = data['_lr_waves'], data['_lr_slots']
