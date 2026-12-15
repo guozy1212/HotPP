@@ -15,7 +15,7 @@ struct Data {
 struct alignas(16) Row { float v[46][C]; };
 static_assert(sizeof(Row)*4==47104);
 
-template<bool Prefetch>
+template<bool Prefetch,bool Sym=false>
 __device__ __forceinline__ void accumulate_row(const Geometry& g,const Radial& r,
                                                Input x,int i,Row& dst) {
     const int c=threadIdx.x%C, lane=c%32;
@@ -27,23 +27,28 @@ __device__ __forceinline__ void accumulate_row(const Geometry& g,const Radial& r
         if constexpr(Prefetch) {
             auto m=broadcast(strip,0);
             Values h{};
-            if(m.source>=0) h=read_values(x,r,c,m);
+            if(m.source>=0) h=read_values<Sym>(x,r,c,m);
             #pragma unroll 1
             for(int k=1;k<count;k++) {
                 const auto next=broadcast(strip,k);
                 Values next_h{};
-                if(next.source>=0) next_h=read_values(x,r,c,next);
-                if(m.source>=0) accumulate(v,m,h);
+                if(next.source>=0) next_h=read_values<Sym>(x,r,c,next);
+                if(m.source>=0) accumulate<Sym>(v,m,h);
                 m=next; h=next_h;
             }
-            if(m.source>=0) accumulate(v,m,h);
+            if(m.source>=0) accumulate<Sym>(v,m,h);
         } else {
             #pragma unroll 1
             for(int k=0;k<count;k++) {
                 const auto m=broadcast(strip,k);
-                if(m.source>=0) accumulate(v,m,read_values(x,r,c,m));
+                if(m.source>=0) accumulate<Sym>(v,m,read_values<Sym>(x,r,c,m));
             }
         }
+    }
+    if constexpr(Sym) {
+        v[tensor(1,0)+1]=v[tensor(0,1)+1];
+        v[tensor(2,0)+1]=v[tensor(0,2)+1];
+        v[tensor(2,1)+1]=v[tensor(1,2)+1];
     }
     #pragma unroll
     for(int k=0;k<46;k++) dst.v[k][c]=v[k];
@@ -118,6 +123,7 @@ __device__ __forceinline__ void product(const Row& m,const Input& w,int c,int sl
     }
 }
 
+template<bool Projected=false>
 __device__ __forceinline__ Activated project(const Row& m,const Data& d,int i,
                                                int c,int col,int slot,bool save_higher) {
     const int sub=c%8;
@@ -127,10 +133,16 @@ __device__ __forceinline__ Activated project(const Row& m,const Data& d,int i,
     float* state=slot?d.state.t:d.state.v;
     Pack v[3]={};
     float y=0.f;
-    product<0>(m,d.wt,c,slot,col,y,v);
-    product<1>(m,d.wt,c,slot,col,y,v);
-    product<2>(m,d.wt,c,slot,col,y,v);
-    product<3>(m,d.wt,c,slot,col,y,v);
+    if constexpr(Projected) {
+        y=m.v[0][c];
+        #pragma unroll
+        for(int p=0;p<3;p++) v[p]=take(m.v[slot ? tensor(slot-1,p)+1 : 1+4*p]+col);
+    } else {
+        product<0>(m,d.wt,c,slot,col,y,v);
+        product<1>(m,d.wt,c,slot,col,y,v);
+        product<2>(m,d.wt,c,slot,col,y,v);
+        product<3>(m,d.wt,c,slot,col,y,v);
+    }
     y+=d.bias.s?d.bias.s[c]:0.f;
     if(d.z.s) d.z.s[i*C+c]=y;
     const auto add=bias?read_four(bias,col):Pack{};
@@ -174,6 +186,7 @@ __device__ __forceinline__ Activated project(const Row& m,const Data& d,int i,
 // Reuse the shared message storage for the just-activated local state.
 // Only the next layer's transformed inputs may be computed ahead of
 // the grid boundary. Its neighborhood traversal remains a separate launch.
+template<bool Projected=false>
 __device__ __forceinline__ void channels(const Row& m,const Next& next,int i,
                                          int c,int col,int slot) {
     const float* wt=slot?next.wt.t:next.wt.v;
@@ -182,15 +195,21 @@ __device__ __forceinline__ void channels(const Row& m,const Next& next,int i,
     float* dst=slot?next.x.t:next.x.v;
     float s=0.f;
     Pack y[3]={};
-    #pragma unroll 4
-    for(int k=0;k<C;k++) {
-        const Pack w=read_four(wt,k*C+col);
-        s=__fmaf_rn(m.v[0][k],__ldg(next.wt.s+k*C+c),s);
+    if constexpr(Projected) {
+        s=m.v[0][c];
         #pragma unroll
-        for(int p=0;p<3;p++) {
-            const float q=m.v[1+slot*3+p][k];
+        for(int p=0;p<3;p++) y[p]=take(m.v[1+3*slot+p]+col);
+    } else {
+        #pragma unroll 4
+        for(int k=0;k<C;k++) {
+            const Pack w=read_four(wt,k*C+col);
+            s=__fmaf_rn(m.v[0][k],__ldg(next.wt.s+k*C+c),s);
             #pragma unroll
-            for(int u=0;u<4;u++) y[p].f[u]=__fmaf_rn(q,w.f[u],y[p].f[u]);
+            for(int p=0;p<3;p++) {
+                const float q=m.v[1+slot*3+p][k];
+                #pragma unroll
+                for(int u=0;u<4;u++) y[p].f[u]=__fmaf_rn(q,w.f[u],y[p].f[u]);
+            }
         }
     }
     next.x.s[i*C+c]=s+(next.bias.s?next.bias.s[c]:0.f);
@@ -203,13 +222,15 @@ __device__ __forceinline__ void channels(const Row& m,const Next& next,int i,
     }
 }
 
-template<bool Cross,int Centers,bool Prefetch>
+#include "body64_tensor.cuh"
+
+template<bool Cross,int Centers,bool Prefetch,bool Sym=false>
 __global__ void body(Geometry g,Radial r,Data d,Next next) {
     constexpr int Atoms=Centers;
     __shared__ Row rows[Atoms];
     const int atom=threadIdx.x/C,c=threadIdx.x%C,i=blockIdx.x*Atoms+atom;
     const int slot=(c%32)/8,col=(c/32*8+c%8)*4;
-    if(i<g.n) accumulate_row<Prefetch>(g,r,d.x,i,rows[atom]);
+    if(i<g.n) accumulate_row<Prefetch,Sym>(g,r,d.x,i,rows[atom]);
     __syncthreads();
     Activated v;
     if(i<g.n) v=project(rows[atom],d,i,c,col,slot,!Cross || !next.end);
@@ -232,9 +253,25 @@ inline bool aligned(const void* p) {return !(uintptr_t(p)&15);}
 } // namespace grouped_forward
 } // namespace
 
+bool body64_tc_supported() {
+    cudaFuncAttributes attr{};
+    const auto status=cudaFuncGetAttributes(&attr,grouped_forward::tc64::body_tc<true>);
+    if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    return attr.ptxVersion>=80 && attr.binaryVersion>=80;
+}
+
+void pack_body64(Body64Weights* dst,const Layer& layer,const Layer& after,cudaStream_t stream) {
+    using grouped_forward::tc64::pack_weights;
+    for(int q=1;q<3;q++) {
+        pack_weights<4><<<32,128,0,stream>>>(dst->projection[q-1],layer.projection[q].forward.w);
+        pack_weights<1><<<8,128,0,stream>>>(dst->channel[q-1],after.channel[q].forward.w);
+    }
+}
+
 bool grouped_message_forward(const Geometry& g,const Radial& r,const Layer& layer,
                    const float* const* x,float* const* z,float* const* state,
-                   const Layer& after,float* const* nextx,bool end,bool& prepared,cudaStream_t stream) {
+                   const Layer& after,float* const* nextx,bool end,bool& prepared,cudaStream_t stream,
+                   bool symmetric,const Body64Weights* packed) {
     using namespace grouped_forward;
     prepared=false;
     if(g.c!=64 || !g.points || g.n<1 || g.n>=INT32_MAX/(64*51) || g.e<1 ||
@@ -278,13 +315,19 @@ bool grouped_message_forward(const Geometry& g,const Radial& r,const Layer& laye
         constexpr int Centers=decltype(count)::value;
         constexpr bool pf=decltype(prefetch)::value;
         const int blocks=(g.n-1)/Centers+1;
-        if(cross) grouped_forward::body<true,Centers,pf><<<blocks,Centers*64,0,stream>>>(g,r,d,next);
+        if(cross && symmetric) grouped_forward::body<true,Centers,pf,true><<<blocks,Centers*64,0,stream>>>(g,r,d,next);
+        else if(cross) grouped_forward::body<true,Centers,pf><<<blocks,Centers*64,0,stream>>>(g,r,d,next);
         else grouped_forward::body<false,Centers,pf><<<blocks,Centers*64,0,stream>>>(g,r,d,next);
     };
     // A small dense graph cannot fill the GPU with four centers per block.
     // Overlap the next feature and coefficient loads only when there are
     // too few blocks to hide latency. Larger graphs keep the lighter loop.
-    if(g.n<=256 && g.e>=16*g.n) run(std::integral_constant<int,1>{},std::true_type{});
+    if(packed) {
+        const int blocks=(g.n-1)/4+1;
+        if(cross && symmetric) tc64::body_tc<true,true><<<blocks,256,0,stream>>>(g,r,d,next,packed);
+        else if(cross) tc64::body_tc<true><<<blocks,256,0,stream>>>(g,r,d,next,packed);
+        else tc64::body_tc<false><<<blocks,256,0,stream>>>(g,r,d,next,packed);
+    } else if(g.n<=256 && g.e>=16*g.n) run(std::integral_constant<int,1>{},std::true_type{});
     else run(std::integral_constant<int,4>{},std::false_type{});
     prepared=cross;
     const auto status=cudaPeekAtLastError();

@@ -1,5 +1,6 @@
-// Dense 64-channel body messages. The 022 path alone uses the symmetry
-// of u (x) u. All components of the learned rank-two features stay distinct.
+// Dense 64-channel body messages. The 022 path uses symmetry of u (x) u.
+// The 202 path can also reuse the upper triangle when the preceding
+// fused Start projection explicitly constructed a symmetric tensor.
 #pragma once
 namespace dense_forward {
 constexpr int C=64;
@@ -45,12 +46,13 @@ struct Values {
     Features h;
     float4 poly[3];
 };
+template<bool Sym=false>
 __device__ __forceinline__ Values read_values(Input x, const Radial& r, int c, Edge m) {
     Values a;
     const float4 *p=reinterpret_cast<const float4*>(r.table)+m.offset+c;
     #pragma unroll
     for(int k=0;k<3;k++) a.poly[k]=__ldg(p+k*C);
-    a.h=read_x<Body,C>(x,m.source,c);
+    a.h=read_x<Body,C,Sym>(x,m.source,c);
     return a;
 }
 
@@ -62,6 +64,7 @@ __host__ __device__ constexpr int upper(int a,int b) {
 }
 __host__ __device__ constexpr int tensor(int a,int b) { return 19+3*(3*a+b); }
 
+template<bool Sym=false>
 __device__ __forceinline__ void accumulate(float *v, const Edge& m, const Values& a) {
     float f[3];
     #pragma unroll
@@ -88,7 +91,7 @@ __device__ __forceinline__ void accumulate(float *v, const Edge& m, const Values
             if(k<=b) v[upper(k,b)]+=s2k*u[b];
             const int z=tensor(k,b);
             v[z]+=v1*u[b];
-            v[z+1]+=h.t[k][b]*f[0];
+            if(!Sym || k<=b) v[z+1]+=h.t[k][b]*f[0];
             v[z+2]+=q2*u[b];
         }
     }

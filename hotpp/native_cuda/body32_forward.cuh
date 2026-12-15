@@ -1,4 +1,4 @@
-// Included at the end of messages.cu. One warp owns one center throughout.
+// Both projection schedules share per-center messages and gates.
 #pragma once
 namespace {
 namespace body32_fwd {
@@ -12,10 +12,14 @@ using grouped_forward::sigmoid;
 constexpr int C=32, warps=2;
 constexpr unsigned mask=0xffffffffu;
 
-// The 3 scalar paths are accumulated directly, as in forward<Body>.
+// Only the first body following a symmetric Start projection can
+// reuse both triangles of the input. The scalar v.u and (T u).u
+// paths are traces of the corresponding outer products. Thus 43
+// accumulators suffice. Expand to the usual 51 before projection.
 // Groups 0..3 hold the vector and the three distinct rows of the tensor.
 struct alignas(16) Row { float a[51][C]; };
 
+template<bool Sym>
 __device__ __forceinline__ void messages(const Geometry& g,const Radial& r,
                                          Input x,int i,int c,Row& row) {
     const unsigned first=bound(g.ip[i],g.e), stop=bound(g.ip[i+1],g.e);
@@ -48,7 +52,7 @@ __device__ __forceinline__ void messages(const Geometry& g,const Radial& r,
             const int interval=__shfl_sync(mask,left,k);
             const auto* table=reinterpret_cast<const float4*>(r.table)+interval*(3*C);
             const auto coeff=read_coefficients<C>(table,c);
-            const auto h=read_x<Body,C>(x,src,c);
+            const auto h=read_x<Body,C,Sym>(x,src,c);
             const float u[3]={__shfl_sync(mask,d.x,k),__shfl_sync(mask,d.y,k),
                               __shfl_sync(mask,d.z,k)};
             const auto f=evaluate_cubic<false>(r,coeff,__shfl_sync(mask,t,k),
@@ -56,7 +60,7 @@ __device__ __forceinline__ void messages(const Geometry& g,const Radial& r,
             const float p=dot3(h.v,u);
             float q[3];
             a[0]+=h.s*f.f[0];
-            a[1]+=p*f.f[1];
+            if constexpr(!Sym) a[1]+=p*f.f[1];
             #pragma unroll
             for(int m=0;m<3;m++) {
                 q[m]=dot3(h.t[m],u);
@@ -68,13 +72,25 @@ __device__ __forceinline__ void messages(const Geometry& g,const Radial& r,
                 #pragma unroll
                 for(int b=0;b<3;b++) {
                     float* z=a+15+4*(3*m+b);
-                    z[0]+=h.s*f.f[2]*u[m]*u[b];
+                    if(!Sym || m<=b) z[0]+=h.s*f.f[2]*u[m]*u[b];
                     z[1]+=h.v[m]*f.f[1]*u[b];
-                    z[2]+=h.t[m][b]*f.f[0];
+                    if(!Sym || m<=b) z[2]+=h.t[m][b]*f.f[0];
                     z[3]+=q[m]*f.f[2]*u[b];
                 }
             }
-            a[2]+=dot3(q,u)*f.f[2];
+            if constexpr(!Sym) a[2]+=dot3(q,u)*f.f[2];
+        }
+    }
+    if constexpr(Sym) {
+        a[1]=a[16]+a[32]+a[48];
+        a[2]=a[18]+a[34]+a[50];
+        #pragma unroll
+        for(int m=1;m<3;++m) {
+            #pragma unroll
+            for(int b=0;b<m;++b) {
+                a[15+4*(3*m+b)]=a[15+4*(3*b+m)];
+                a[17+4*(3*m+b)]=a[17+4*(3*b+m)];
+            }
         }
     }
     #pragma unroll
@@ -132,15 +148,8 @@ __device__ __forceinline__ Result transform(const Row& row,Input wt,Input bias,
     return y;
 }
 
-__global__ void body(Geometry g,Radial r,Data d,Next next) {
-    __shared__ Row rows[warps];
-    const int warp=threadIdx.x/C, i=blockIdx.x*warps+warp;
-    if(i>=g.n) return;
-    const int c=threadIdx.x%C, group=c/8, col=4*(c%8);
-    Row& row=rows[warp];
-    messages(g,r,d.x,i,c,row);
-    auto y=transform<4,3>(row,d.wt,d.bias,c,group,col);
-    const int offset=(group?9*i+3*(group-1):3*i)*C+col;
+__device__ __forceinline__ void activate_row(const Data& d,const Next& next,Result& y,
+                                              int i,int c,int group,int col,int offset) {
     float* z=group?d.z.t:d.z.v;
     float* state=(group?d.state.t:d.state.v)+offset;
     if(d.z.s) d.z.s[i*C+c]=y.s;
@@ -174,6 +183,19 @@ __global__ void body(Geometry g,Radial r,Data d,Next next) {
         #pragma unroll
         for(int m=0;m<3;m++) put(state+m*C,y.v[m]);
     }
+}
+
+template<bool Sym>
+__global__ void body(Geometry g,Radial r,Data d,Next next) {
+    __shared__ Row rows[warps];
+    const int warp=threadIdx.x/C, i=blockIdx.x*warps+warp;
+    if(i>=g.n) return;
+    const int c=threadIdx.x%C, group=c/8, col=4*(c%8);
+    Row& row=rows[warp];
+    messages<Sym>(g,r,d.x,i,c,row);
+    auto y=transform<4,3>(row,d.wt,d.bias,c,group,col);
+    const int offset=(group?9*i+3*(group-1):3*i)*C+col;
+    activate_row(d,next,y,i,c,group,col,offset);
     if(!next.x.s) return;
     // The terminal layer needs higher ranks only through this transform.
     // Protect both reuse of the message buffer and the ensuing warp reads.
@@ -189,6 +211,8 @@ __global__ void body(Geometry g,Radial r,Data d,Next next) {
     for(int m=0;m<3;m++) put(dst+m*C,out.v[m]);
 }
 
+#include "body32_tensor.cuh"
+
 inline bool supported(const Pair& pair,int width) {
     const auto& f=pair.forward;
     const auto& b=pair.reverse;
@@ -199,10 +223,19 @@ inline bool supported(const Pair& pair,int width) {
 } // namespace body32_fwd
 } // namespace
 
+bool body32_tc_supported() {
+    // New hardware can JIT an older virtual architecture. Check the
+    // actual kernel image before entering graph capture.
+    cudaFuncAttributes attr{};
+    const auto status=cudaFuncGetAttributes(&attr,body32_fwd::body_tc<false>);
+    if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    return attr.ptxVersion>=80 && attr.binaryVersion>=80;
+}
+
 bool body32_forward(const Geometry& g,const Radial& r,const Layer& layer,
                     const float* const* x,float* const* z,float* const* state,
                     const Layer& after,float* const* next_x,bool end,
-                    bool& prepared,cudaStream_t stream) {
+                    bool& prepared,cudaStream_t stream,bool symmetric,bool tensor_cores) {
     using namespace body32_fwd;
     using grouped_forward::aligned;
     prepared=false;
@@ -222,21 +255,34 @@ bool body32_forward(const Geometry& g,const Radial& r,const Layer& layer,
                      !aligned(next_x[q]) || next_x[q]==x[q] ||
                      next_x[q]==state[q] || (z && next_x[q]==z[q]))) cross=false;
     }
+    // MMA reads the original [output,path,input] weights.
+    auto weights=[tensor_cores](const Pair* p) -> Input {
+        if(tensor_cores) return {p[0].forward.w,p[1].forward.w,p[2].forward.w};
+        return {p[0].reverse.w,p[1].reverse.w,p[2].reverse.w};
+    };
     const auto* p=layer.projection;
     const Data d{{x[0],x[1],x[2]},
-                 {p[0].reverse.w,p[1].reverse.w,p[2].reverse.w},
+                 weights(p),
                  {p[0].forward.bias,p[1].forward.bias,p[2].forward.bias},
                  z?Output{z[0],z[1],z[2]}:Output{}, {state[0],state[1],state[2]},
                  layer.gate_weight[1],layer.gate_bias[1],layer.gate_weight[2],layer.gate_bias[2]};
     Next next{};
     if(cross) {
         const auto* a=after.channel;
-        next.wt={a[0].reverse.w,a[1].reverse.w,a[2].reverse.w};
+        next.wt=weights(a);
         next.bias={a[0].forward.bias,a[1].forward.bias,a[2].forward.bias};
         next.x={next_x[0],next_x[1],next_x[2]};
         next.end=end;
     }
-    body32_fwd::body<<<(g.n-1)/warps+1,warps*C,0,stream>>>(g,r,d,next);
+    if(tensor_cores) {
+        const int blocks=(g.n-1)/tc_warps+1;
+        if(symmetric) body_tc<true><<<blocks,tc_warps*C,0,stream>>>(g,r,d,next);
+        else body_tc<false><<<blocks,tc_warps*C,0,stream>>>(g,r,d,next);
+    } else {
+        const int blocks=(g.n-1)/warps+1;
+        if(symmetric) body32_fwd::body<true><<<blocks,warps*C,0,stream>>>(g,r,d,next);
+        else body32_fwd::body<false><<<blocks,warps*C,0,stream>>>(g,r,d,next);
+    }
     const auto status=cudaPeekAtLastError();
     if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     prepared=cross;

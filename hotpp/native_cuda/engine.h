@@ -48,6 +48,12 @@ const char *hotpp_prepare_sized(const Potential*, const Frame*, int n, int capac
                                 cudaStream_t, void **instance, size_t *bytes,
                                 Geometry64, int float4_tables, const void *exact_radial,
                                 size_t limit, size_t *full_bytes, int *kept);
+// Opt in to compensated Tensor Core projections for supported plans.
+// Unsupported shapes and devices follow the regular sized preparation.
+const char *hotpp_prepare_sized_tc(const Potential*, const Frame*, int n, int capacity,
+                                   cudaStream_t, void **instance, size_t *bytes,
+                                   Geometry64, int float4_tables, const void *exact_radial,
+                                   size_t limit, size_t *full_bytes, int *kept);
 const char *hotpp_prepare_geometry64(const Potential*, const Frame*, int n, int capacity,
                                     cudaStream_t, void **instance, size_t *bytes,
                                     Geometry64, int float4_tables, const void *exact_radial);
@@ -68,12 +74,20 @@ void hotpp_destroy(void *instance);
 void body_tile(const Geometry&, const Radial&, int first, int count,
                const float* const* x, float* const* y, cudaStream_t);
 
+// Four BF16 pairs per uint4, with separate rank-one and rank-two matrices.
+struct Body64Weights {
+    uint4 projection[2][4*1024], channel[2][1024];
+};
+static_assert(sizeof(Body64Weights)==160*1024);
+bool body64_tc_supported();
+void pack_body64(Body64Weights* dst,const Layer& layer,const Layer& after,cudaStream_t stream);
+
 // When possible, write the next layer's transformed features as well.
 // On false nothing was enqueued and the caller uses body_tile.
 bool grouped_message_forward(const Geometry&, const Radial&, const Layer&,
                              const float* const* x, float* const* z, float* const* state,
                              const Layer& after, float* const* next_x, bool end,
-                             bool& prepared, cudaStream_t);
+                             bool& prepared, cudaStream_t, bool symmetric, const Body64Weights*);
 
 // One 32-bit slot in the old reverse order stores a directed edge and
 // its local center. Longer lists fall back to the per-center VJP.
@@ -89,13 +103,14 @@ int configure_body_groups(int width, int n, int capacity);
 bool body64_backward(const Geometry&, const Radial&, const Layer&,
                      const float* const* x, const float* const* z,
                      const float* const* state, float* const* dx, cudaStream_t,
-                     const float4* packed, int group_size);
+                     const float4* packed, int group_size, bool symmetric=false);
 
+bool body32_tc_supported();
 bool body32_forward(const Geometry&, const Radial&, const Layer&,
                     const float* const* x, float* const* z, float* const* state,
                     const Layer& after, float* const* next_x, bool end,
-                    bool& prepared, cudaStream_t);
+                    bool& prepared, cudaStream_t, bool symmetric, bool tensor_cores);
 bool body32_backward(const Geometry&, const Radial&, const Layer&,
                      const float* const* x, const float* const* z,
                      const float* const* state, float* const* dx, cudaStream_t,
-                     const float4* packed, int group_size);
+                     const float4* packed, int group_size, bool symmetric);

@@ -382,10 +382,10 @@ Plan Model::prepare(const Frame& f, int n, int capacity, cudaStream_t stream,
     auto plan = std::make_shared<PlanState>();
     plan->model = state_;
     plan->stream = stream;
-    const char* error=use_double ?
-        hotpp_prepare_geometry64(&state_->p,&f,n,capacity,stream,&plan->graph,&plan->bytes,
-                                 wide,0,nullptr) :
-        hotpp_prepare(&state_->p,&f,n,capacity,stream,&plan->graph,&plan->bytes);
+    const auto prepare_plan=info().compensation_requested && (info().width==32 || info().width==64) ?
+        hotpp_prepare_sized_tc : hotpp_prepare_sized;
+    const char* error=prepare_plan(&state_->p,&f,n,capacity,stream,&plan->graph,&plan->bytes,
+                                   wide,0,nullptr,0,nullptr,nullptr);
     if (error) throw std::runtime_error(error);
     return Plan(std::move(plan));
 }

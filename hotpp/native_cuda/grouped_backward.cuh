@@ -2,7 +2,7 @@
 // strip of edges for nearby centers.
 #pragma once
 
-template<int Width>
+template<int Width,bool Sym=false>
 __device__ __forceinline__ void scatter_features(Output out,int j,int c,const Features& d) {
     const size_t base=size_t(j)*Width;
     atomicAdd(out.s+base+c,d.s);
@@ -11,7 +11,7 @@ __device__ __forceinline__ void scatter_features(Output out,int j,int c,const Fe
         atomicAdd(out.v+3*base+k*Width+c,d.v[k]);
         #pragma unroll
         for(int b=0;b<3;++b)
-            atomicAdd(out.t+9*base+(3*k+b)*Width+c,d.t[k][b]);
+            if(!Sym || b>=k) atomicAdd(out.t+9*base+(3*k+b)*Width+c,d.t[k][b]);
     }
 }
 
@@ -62,7 +62,7 @@ union alignas(16) SharedRow {
 static_assert(sizeof(SharedRow<32>)==sizeof(SharedRow<64>));
 static_assert(sizeof(SharedRow<64>)==46*32*sizeof(float) && sizeof(SharedRow<64>)*8<=48*1024);
 
-template<int Width,int G>
+template<int Width,int G,bool Sym>
 __device__ __forceinline__ void accumulate_groups(Geometry g,Radial r,LayerData p,SharedRow<Width>* row,int from,int to,int first,int last,int warp,int lane,int c) {
     // build_columns places edges with the same source next to each other
     // inside each hash segment. Split the flat member list evenly between
@@ -100,7 +100,7 @@ __device__ __forceinline__ void accumulate_groups(Geometry g,Radial r,LayerData 
             ends&=ends-1;
             const int j=__shfl_sync(full,source,k);
             if(j>=0) {
-                const Features x=read_x<Body,Width>(p.x,j,c);
+                const Features x=read_x<Body,Width,Sym>(p.x,j,c);
                 Features dx={};
                 #pragma unroll 1
                 for(;k<end;++k) {
@@ -115,10 +115,10 @@ __device__ __forceinline__ void accumulate_groups(Geometry g,Radial r,LayerData 
                     const RadialPoint gate{__shfl_sync(full,point.value,k),__shfl_sync(full,point.slope,k)};
                     const auto f=evaluate_cubic<true>(r,cf,dir.w,gate);
                     const int id=item&(Tile::edge_limit-1);
-                    const float sum=edge<true>(x,p.dx,j,c,dir,a,f,&dx);
+                    const float sum=edge<true,Sym>(x,p.dx,j,c,dir,a,f,&dx);
                     if(lane<4)atomicAdd(reinterpret_cast<float*>(g.grad+id)+lane,sum);
                 }
-                scatter_features<Width>(p.dx,j,c,dx);
+                scatter_features<Width,Sym>(p.dx,j,c,dx);
             }
             k=end;
         }
@@ -127,7 +127,7 @@ __device__ __forceinline__ void accumulate_groups(Geometry g,Radial r,LayerData 
 
 // Each block owns G centers and 32 channels. The second half of a
 // 64-channel projection needs the same gate gradients as the first half.
-template<int Width, int G, bool Packed=false>
+template<int Width, int G, bool Packed=false,bool Sym=false>
 __global__ void __launch_bounds__(32*G,16/G) grouped_vjp(Geometry g,Radial r,LayerData p) {
     constexpr int halves=Width/32;
     extern __shared__ float4 storage[];
@@ -147,15 +147,18 @@ __global__ void __launch_bounds__(32*G,16/G) grouped_vjp(Geometry g,Radial r,Lay
         if constexpr(Width==64) a=pack(project(p,row[warp].dz,c));
         else a=pack(project_impl<Packed>(p,row[warp].dz,c));
         __syncwarp(full);
+        if constexpr(Sym) {
+            a.z[0][1]+=a.z[1][0]; a.z[0][2]+=a.z[2][0]; a.z[1][2]+=a.z[2][1];
+        }
         row[warp].projection.put(lane,a);
     }
     __syncthreads();
-    accumulate_groups<Width,G>(g,r,p,row,from,to,first,last,warp,lane,c);
+    accumulate_groups<Width,G,Sym>(g,r,p,row,from,to,first,last,warp,lane,c);
 }
 
-template<int Width, int G, bool Packed=false>
+template<int Width, int G, bool Packed=false,bool Sym=false>
 void launch_group(Geometry g,Radial r,LayerData p,cudaStream_t stream) {
     constexpr int bytes=G*sizeof(SharedRow<Width>);
     const int blocks=(Width/32)*((g.n-1)/G+1);
-    grouped_vjp<Width,G,Packed><<<blocks,32*G,bytes,stream>>>(g,r,p);
+    grouped_vjp<Width,G,Packed,Sym><<<blocks,32*G,bytes,stream>>>(g,r,p);
 }

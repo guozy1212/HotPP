@@ -90,7 +90,7 @@ __global__ void vjp(Geometry g,Radial r,LayerData p) {
 bool body32_backward(const Geometry& g,const Radial& r,const Layer& layer,
                      const float* const* x,const float* const* z,
                      const float* const* state,float* const* dx,cudaStream_t stream,
-                     const float4* packed,int group_size) {
+                     const float4* packed,int group_size,bool symmetric) {
     using namespace body32_bwd;
     if(g.c!=C || !g.points || r.scale==0)return false;
     if(g.n<1 || g.e<0 || !g.ip || (g.e && (!g.io || !g.du || !g.j || !g.grad)) ||
@@ -117,12 +117,19 @@ bool body32_backward(const Geometry& g,const Radial& r,const Layer& layer,
         if(cudaMemsetAsync(dx[a],0,sizeof(float)*size_t(g.n)*C*count,stream)!=cudaSuccess)
             throw std::runtime_error("Cannot initialize body32 feature adjoints");
     if(!g.e)return true;
-    if(group_size==16) {
-        if(packed)dense::launch_group<C,16,true>(g,r,p,stream);
-        else dense::launch_group<C,16,false>(g,r,p,stream);
-    } else if(group_size==8) {
-        if(packed)dense::launch_group<C,8,true>(g,r,p,stream);
-        else dense::launch_group<C,8,false>(g,r,p,stream);
+    if(group_size==16 || group_size==8) {
+        auto launch=[&](auto size,auto sym) {
+            constexpr int G=decltype(size)::value;
+            constexpr bool Sym=decltype(sym)::value;
+            if(packed) dense::launch_group<C,G,true,Sym>(g,r,p,stream);
+            else dense::launch_group<C,G,false,Sym>(g,r,p,stream);
+        };
+        auto group=[&](auto size) {
+            if(symmetric) launch(size,std::true_type{});
+            else launch(size,std::false_type{});
+        };
+        if(group_size==16) group(std::integral_constant<int,16>{});
+        else group(std::integral_constant<int,8>{});
     } else {
         const int blocks=(g.n-1)/Warps+1;
         if(packed)vjp<true><<<blocks,C*Warps,0,stream>>>(g,r,p);

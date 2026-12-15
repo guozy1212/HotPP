@@ -58,7 +58,7 @@ def test_vector_tables_preserve_archive(tmp_path):
     assert export_weights(weights, tmp_path / "packed.hotpp") == original
 
 
-@pytest.mark.parametrize("width,compensated", [(16, False), (64, True)])
+@pytest.mark.parametrize("width,compensated", [(16, False), (32, True), (64, True)])
 def test_native_archive_export(tmp_path, width, compensated):
     model = _model(width)
     original = {k: t.clone() for k, t in model.state_dict().items()}
@@ -71,7 +71,8 @@ def test_native_archive_export(tmp_path, width, compensated):
     assert data[_PREFIX.size:_START] == _TAG
     c, depth, nz, active, requested, pairs, _, _, _, cutoff = _HEADER.unpack_from(data, _START)
     assert (c, depth, nz, active, requested, cutoff) == (width, 3, 32, 2, compensated, 5.)
-    assert bool(pairs) == compensated
+    # Width 32 uses on-the-fly TF32 splits and keeps ordinary archive weights.
+    assert bool(pairs) == (compensated and width == 64)
     # Only real species are stored. The all-NaN rows in the in-memory sparse
     # embedding must not leak into the archive.
     offset = _START + _HEADER.size
@@ -123,15 +124,15 @@ def test_native_archive_rejects_invalid_weights(tmp_path, case, reason):
 
 
 @pytest.mark.skipif(not _VERIFY, reason="set HOTPP_NATIVE_ARCHIVE_VERIFY to the CPU verifier")
-@pytest.mark.parametrize("width,packed", [(16, False), (64, True)])
-def test_cpp_archive_reader(tmp_path, width, packed):
+@pytest.mark.parametrize("width,compensated", [(16, False), (32, True), (64, True)])
+def test_cpp_archive_reader(tmp_path, width, compensated):
     path = tmp_path / "model.hotpp"
-    sha = export_model(_model(width), path, compensated=packed)
+    sha = export_model(_model(width), path, compensated=compensated)
     result = subprocess.run([_VERIFY, path, sha], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     assert f"{sha} width={width} layers=3 cutoff_A=5" in result.stdout
     assert "Z=7 31" in result.stdout
-    assert ("packed_pairs=0 " not in result.stdout) == packed
+    assert ("packed_pairs=0 " not in result.stdout) == (compensated and width == 64)
 
 
 @pytest.mark.skipif(not _VERIFY, reason="set HOTPP_NATIVE_ARCHIVE_VERIFY to the CPU verifier")
@@ -173,7 +174,7 @@ def test_cpp_archive_rejects_corruption(tmp_path):
 
 @pytest.mark.skipif(not _RUNNER or os.getenv("HOTPP_TEST_CUDA") != "1",
                     reason="set HOTPP_TEST_CUDA=1 and HOTPP_NATIVE_ARCHIVE_RUNNER")
-@pytest.mark.parametrize("width,compensated", [(32, False), (64, False), (64, True)])
+@pytest.mark.parametrize("width,compensated", [(32, False), (32, True), (64, False), (64, True)])
 @pytest.mark.parametrize("wide", [False, True])
 def test_cpp_archive_replay_against_fp64(tmp_path, width, compensated, wide):
     model = _model(width)

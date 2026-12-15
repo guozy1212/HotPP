@@ -25,6 +25,9 @@ class NativeInference:
     Build once per frozen model. Supply current coordinates and a full directed
     edge list with Cartesian periodic offsets every step. Outputs are borrowed
     until the next call. Use one instance per concurrent CUDA stream.
+
+    On SM80+ the compensated option permits three-product Tensor Core
+    projections with FP32 accumulation in eligible inline-table plans.
     """
     backend = "native_cuda"
 
@@ -138,7 +141,11 @@ class NativeInference:
             wide = Geometry64(ptrs["coordinate"], ptrs["offset"])
             frame.coordinate = frame.offset = None
         if hasattr(self._lib, "hotpp_prepare_sized"):
-            _check(self._lib.hotpp_prepare_sized(
+            prepare = self._lib.hotpp_prepare_sized
+            if (self.compensated and self.radial_table == "inline"
+                    and self._weights.potential.width in (32, 64)):
+                prepare = getattr(self._lib, "hotpp_prepare_sized_tc", prepare)
+            _check(prepare(
                 *args, wide, self._weights.vector_tables, self._weights.exact,
                 self.workspace_limit_bytes or 0, ct.byref(full_size), ct.byref(kept)))
         elif self.workspace_limit_bytes is not None:

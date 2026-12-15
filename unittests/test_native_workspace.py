@@ -1,6 +1,7 @@
 """Bounded native inference on changing frames with synthetic weights."""
 import copy
 import os
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -89,6 +90,41 @@ def test_checkpointed_adjoint_on_reordered_frames(width, depth, keep):
         for key in ("forces", "virial"):
             error = (actual[key] - baseline[key]).norm()
             assert error < .001 * expected[key].norm()
+
+
+@_GPU
+@pytest.mark.parametrize("compensated", [False, True])
+@pytest.mark.parametrize("width", [32, 64])
+def test_inline_five_layer_replay(width, compensated, monkeypatch):
+    """Exercise partial groups, changing atom labels, and the one-layer tape."""
+    if compensated and torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("compensated Tensor Core path requires SM80+")
+    copies = 1171  # 8197 atoms, with an incomplete five-center tile.
+    model = _model(width, 5)
+    oracle = copy.deepcopy(model).double()
+    options = dict(radial_table="inline", compensated=compensated,
+                   capacity_factor=1., capacity_multiple=24*7*copies)
+    full = NativeInference(model.cuda(), properties=_PROPS, **options)
+    energy = NativeInference(model, properties=("energy",), **options)
+    assert full.compensated == energy.compensated == compensated
+    # A stale library silently falls back to the ordinary entry point.
+    prepare = Mock(wraps=full._lib.hotpp_prepare_sized_tc)
+    monkeypatch.setattr(full._lib, "hotpp_prepare_sized_tc", prepare)
+    rng = torch.Generator().manual_seed(339)
+    frames = _frames()
+    for i, name in enumerate(("left", "tilted", "isolated", "return")):
+        frame = frames[name]
+        data, expected = _copies(frame, _oracle(oracle, frame), copies, rng)
+        device = _device(data)
+        _check(full(device), expected, data)
+        _check(energy(device), {"energy": expected["energy"]}, data)
+        if not i:
+            cap = full.workspace_bytes - 64*len(data["coordinate"])*width*4
+            limited = NativeInference(model, properties=_PROPS, workspace_limit_bytes=cap, **options)
+        _check(limited(device), expected, data)
+        assert limited.retained_layers == 1 and limited.workspace_bytes <= cap
+        assert full.captures == limited.captures == energy.captures == 1
+    assert prepare.called == compensated
 
 
 @_GPU

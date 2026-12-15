@@ -114,7 +114,7 @@ __device__ __forceinline__ Factors lookup(const Radial& r, float d, int c, int e
     return a;
 }
 
-template<Kind K, int C>
+template<Kind K, int C,bool Sym=false>
 __device__ __forceinline__ Features read_x(Input x, int j, int c) {
     Features h = {};
     const size_t base = size_t(j)*C;
@@ -125,7 +125,7 @@ __device__ __forceinline__ Features read_x(Input x, int j, int c) {
             h.v[a] = x.v[3*base + a*C + c];
             #pragma unroll
             for (int b = 0; b < 3; ++b)
-                h.t[a][b] = x.t[9*base + (3*a+b)*C + c];
+                h.t[a][b] = x.t[9*base + (Sym && a>b?3*b+a:3*a+b)*C + c];
         }
     }
     return h;

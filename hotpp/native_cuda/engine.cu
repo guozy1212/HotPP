@@ -8,6 +8,7 @@
 #include "engine.h"
 #include "projection.cuh"
 #include "channels64.cuh"
+#include "start_channels.cuh"
 #include "packed_linear.cuh"
 #include "exact_radial.cuh"
 #include <cub/device/device_scan.cuh>
@@ -213,28 +214,76 @@ __global__ void embed(int n, int c, int nz, const int64_t* z, const float* table
     assert(isfinite(v));
     state[t]=v;
 }
-__device__ float warp_sum(float v) {
+template<class T>
+__device__ T warp_sum(T v) {
     #pragma unroll
     for(int d=16;d;d>>=1) v+=__shfl_down_sync(0xffffffff,v,d);
     return v;
 }
 // Finish the scalar MLP and seed its derivative in the same pass.
+// Compensated plans use double here to limit amplification by stddev.
+template<class T>
 __global__ void readout(Potential p, Frame f, int n, float* z, bool backward) {
     const int i=(blockIdx.x*blockDim.x+threadIdx.x)/32;
     if (i >= n) return;
     const int lane=threadIdx.x%32;
-    float sum=0.f;
+    T sum=0;
     for (int j=lane;j<p.width;j+=32) {
         const int idx=i*p.width+j;
-        const float x=z[idx], a=1.f/(1.f+expf(-x)), w=p.last[j];
+        const T x=z[idx], w=p.last[j];
+        const T a=T(1)/(T(1)+exp(-x));
         sum+=w*(x*a);
         if (backward) z[idx]=p.stddev*w*a*(1.f+x*(1.f-a));
     }
     sum=warp_sum(sum);
     if (lane==0 && f.energy) {
-        float site=__fadd_rn(__fmul_rn(sum+p.bias,p.stddev),p.mean);
+        T site;
+        if constexpr(std::is_same_v<T,float>)
+            site=__fadd_rn(__fmul_rn(sum+p.bias,p.stddev),p.mean);
+        else site=(sum+p.bias)*p.stddev+p.mean;
         atomicAdd(f.energy,double(site+p.ground[f.species[i]]));
     }
+}
+// The width-64 readout can magnify small projection errors before
+// cancellation between channels. Accumulate groups of four in FP32,
+// then sum in double through SiLU, the derivative seed and site energy.
+// Each warp owns one atom and reuses its input lanes for both halves.
+__global__ void readout64(Potential p,Frame f,int n,const float* state,float* z,bool backward) {
+    const int i=(blockIdx.x*blockDim.x+threadIdx.x)/32;
+    if(i>=n)return;
+    const int j=threadIdx.x%32;
+    constexpr int C=64, chunks=C/32;
+    double values[chunks]={};
+    constexpr int group=4;
+    #pragma unroll
+    for(int a=0;a<chunks;++a) {
+        const float own=state[i*C+a*32+j];
+        #pragma unroll 2
+        for(int base=0;base<32;base+=group) {
+            float sum[chunks]={};
+            #pragma unroll
+            for(int k=0;k<group;++k) {
+                const float x=__shfl_sync(0xffffffff,own,base+k);
+                #pragma unroll
+                for(int b=0;b<chunks;++b)
+                    sum[b]=__fmaf_rn(x,p.readout.reverse.w[(a*32+base+k)*C+b*32+j],sum[b]);
+            }
+            #pragma unroll
+            for(int b=0;b<chunks;++b) values[b]+=double(sum[b]);
+        }
+    }
+    double energy=0.;
+    #pragma unroll
+    for(int b=0;b<chunks;++b) {
+        const int c=b*32+j;
+        const double x=values[b]+(p.readout.forward.bias?p.readout.forward.bias[c]:0.f);
+        const double w=p.last[c],gate=1./(1.+exp(-x));
+        energy+=w*x*gate;
+        if(backward) z[i*C+c]=double(p.stddev)*w*gate*(1.+x*(1.-gate));
+    }
+    energy=warp_sum(energy);
+    if(!j && f.energy)
+        atomicAdd(f.energy,(energy+p.bias)*double(p.stddev)+double(p.mean)+double(p.ground[f.species[i]]));
 }
 __device__ __forceinline__ double sum_warp(double value) {
     #pragma unroll
@@ -349,12 +398,29 @@ __global__ void pack_projection(float4* dst,const float* src,int count,int width
     dst[t]=make_float4(w[0],w[width],w[2*width],count==4?w[3*width]:0.f);
 }
 
+// The compensated 64-wide projection uses the original FP32 weights,
+// including when a legacy archive also provides FP16 split matrices.
+// Check every input to the pre-capture pack before choosing this route.
+bool can_pack_body64(const Potential& p) {
+    for(int l=1;l+1<p.count;l++) {
+        for(int q=0;q<3;q++) {
+            const auto& f=p.layers[l].projection[q].forward;
+            const auto& a=p.layers[l+1].channel[q].forward;
+            if(f.k!=(q ? 256 : 192) || f.n!=64 || a.k!=64 || a.n!=64 ||
+               !f.w || !a.w || ((uintptr_t(f.w)|uintptr_t(a.w))&7u)) return false;
+        }
+    }
+    return body64_tc_supported();
+}
+
 struct Launch {
+    Body64Weights* weights64=nullptr;
     std::vector<float4*> projection_weights;
     // 2048 centers limit the FP32 51-path tile to 25.5 MiB. Read all
     // source atoms from the tape regardless of the tile boundary.
     static constexpr int chunk=2048;
     bool compact=false;
+    bool tensor_cores=false;
     // Positive only for memory-constrained force plans. Keep this many
     // nonterminal layers, reconstruct older activations from this frame.
     int retained=0;
@@ -512,6 +578,13 @@ struct Launch {
         // Set only during graph construction, when a body also writes
         // the transformed inputs of the following layer on the same stream.
         int ready_layer=-1;
+        // With a full tape the Start moments and first channel input
+        // share a row. Only this input is guaranteed symmetric. A rolling
+        // tape needs the original residual and projection replay order.
+        const bool fuse_start=compact && (c==32 || c==64) && !retained && p.count>2 &&
+            g.points && g.e>0 && n<=INT32_MAX/(9*c) &&
+            (c==32 ? start_channels::supported<32>(p.layers[0],p.layers[1]) :
+                     start_channels::supported<64>(p.layers[0],p.layers[1]));
         auto pass = [&](int l, bool back, bool save=true, bool tail=false) {
             // A reconstructed prefix only keeps the last K projections.
             // For its last layer we need z but never the next residual.
@@ -580,9 +653,15 @@ struct Launch {
                         matrices.apply(h,s,b.channel[q].forward,n*components[q],state[q],a.x[q],false);
                 if(compact && kind==1) {
                     bool prepared=false;
-                    auto forward=c==32 ? body32_forward : grouped_message_forward;
-                    if(forward(g,radial,b,a.x,save?a.z:nullptr,state,p.layers[l+1],
-                               tail ? nullptr : tape[l+1].x,l+2==p.count,prepared,s)) {
+                    float** next=tail ? nullptr : tape[l+1].x;
+                    const bool end=l+2==p.count;
+                    const bool done=c==32 ?
+                        body32_forward(g,radial,b,a.x,save?a.z:nullptr,state,p.layers[l+1],
+                                       next,end,prepared,s,fuse_start && l==1,tensor_cores) :
+                        grouped_message_forward(g,radial,b,a.x,save?a.z:nullptr,state,
+                                                p.layers[l+1],next,end,prepared,s,fuse_start && l==1,
+                                                weights64 ? weights64+(l-1) : nullptr);
+                    if(done) {
                         if(prepared) ready_layer=l+1;
                         return;
                     }
@@ -602,19 +681,30 @@ struct Launch {
                     return;
                 }
                 message_forward(g,radial,kind,a.x,y,s);
+                if(!kind && fuse_start) {
+                    if(c==32) start_channels::run<32,false>(n,b,p.layers[1],y,save?a.z:nullptr,state,nullptr,s);
+                    else start_channels::run<64,false>(n,b,p.layers[1],y,save?a.z:nullptr,state,nullptr,s);
+                    ready_layer=1;
+                    return;
+                }
             }
             // A fused VJP reads z until the last center completes. Keep dx
             // in storage disjoint from x, z and all live residuals.
-            auto backward=c==32 ? body32_backward : body64_backward;
-            const bool fused=back && kind==1 && (c!=32 || compact) &&
-                backward(g,radial,b,a.x,a.z,state,end_dx,s,
-                         projection_weights.empty()?nullptr:projection_weights[l],group_size);
+            const float4* weights=projection_weights.empty()?nullptr:projection_weights[l];
+            const bool fused=back && kind==1 && (c==32 ?
+                compact && body32_backward(g,radial,b,a.x,a.z,state,end_dx,s,
+                                           weights,group_size,fuse_start && l==1) :
+                body64_backward(g,radial,b,a.x,a.z,state,end_dx,s,weights,group_size,fuse_start && l==1));
             if (back && kind==1 && compact && !fused)
                 throw std::runtime_error("Compact body requires a fused message VJP");
             if(fused) dx=end_dx;
             const int outputs=kind==2 ? 1 : 3;
             if(!back) {
                 for(int q=0;q<outputs;++q) project(q,0,n,y[q]);
+                return;
+            }
+            if(!kind && fuse_start) {
+                message_backward(g,radial,kind,a.x,y,dx,s);
                 return;
             }
             if(!fused) {
@@ -630,13 +720,26 @@ struct Launch {
             }
             // The residual carries the previous adjoint, except for ranks
             // absent at the readout. The embedding has no spatial gradient.
+            if(l==1 && fuse_start) {
+                if(c==32) start_channels::run<32,true>(n,p.layers[0],b,tape[1].x,tape[0].z,state,dx,s);
+                else start_channels::run<64,true>(n,p.layers[0],b,tape[1].x,tape[0].z,state,dx,s);
+                return;
+            }
             if(kind && !channels64::channels(b,n,kind,true,dx,state,s))
                 for(int q=0;q<3;q++)
                     matrices.apply(h,s,b.channel[q].reverse,n*components[q],dx[q],state[q],kind!=2 || !q);
         };
         for(int l=0;l<p.count;l++) pass(l,false);
-        matrices.apply(h,s,p.readout.forward,n,state[0],paths,false);
-        readout<<<blocks(n*32),B,0,s>>>(p,f,n,paths,derivatives);
+        // Readout never needs the host-only layer descriptors.
+        Potential head=p;
+        head.layers=nullptr;
+        if(compact && c==64 && p.count>2 && channels64::ready<64>(p.readout)) {
+            readout64<<<blocks(n*32),B,0,s>>>(head,f,n,state[0],paths,derivatives);
+        } else {
+            matrices.apply(h,s,p.readout.forward,n,state[0],paths,false);
+            if(tensor_cores) readout<double><<<blocks(n*32),B,0,s>>>(head,f,n,paths,derivatives);
+            else readout<float><<<blocks(n*32),B,0,s>>>(head,f,n,paths,derivatives);
+        }
         if(derivatives) {
             matrices.apply(h,s,p.readout.reverse,n,paths,state[0],false);
             pass(p.count-1,true);
@@ -687,7 +790,8 @@ extern "C" int hotpp_abi_version() { return 1; }
 static const char *prepare_impl(const Potential* p, const Frame* f, int n, int e,
                                     cudaStream_t owner, void **result, size_t *bytes,
                                     const ExactRadial* networks, bool prepacked, Geometry64 wide={},
-                                    size_t limit=0, size_t* full_bytes=nullptr, int* kept=nullptr) {
+                                    size_t limit=0, size_t* full_bytes=nullptr, int* kept=nullptr,
+                                    bool allow_tc=false) {
     try {
         if(!p || !p->layers || !f || !result || !bytes)
             throw std::invalid_argument("Missing native model, frame or output descriptor");
@@ -721,6 +825,27 @@ static const char *prepare_impl(const Potential* p, const Frame* f, int n, int e
         run.prepacked=prepacked;
         // A minimum of four centers leaves room for one fallback tile.
         run.compact=n>=4 && run.packed;
+        const bool tc64=allow_tc && p->width==64 && p->count>2 && run.compact && can_pack_body64(*p);
+        Potential local{};
+        std::vector<Layer> layers;
+        if(tc64) {
+            // The descriptors live only through capture. The caller's
+            // archive and all of its device allocations remain intact.
+            local=*p;
+            layers.assign(p->layers,p->layers+p->count);
+            for(auto& layer:layers) {
+                for(auto* maps : {layer.channel,layer.projection}) {
+                    for(int q=0;q<3;q++) {
+                        for(auto* m : {&maps[q].forward,&maps[q].reverse}) {
+                            m->hi=m->lo=nullptr;
+                            m->inverse=nullptr;
+                        }
+                    }
+                }
+            }
+            local.layers=layers.data();
+            run.packed=p=&local;
+        }
         for (int i=1;run.compact && i+1<p->count;++i)
             for (int q=0;q<3;++q) {
                 const auto& pmap=p->layers[i].projection[q];
@@ -772,7 +897,19 @@ static const char *prepare_impl(const Potential* p, const Frame* f, int n, int e
             throw std::runtime_error("Native CUDA workspace needs at least "+std::to_string(*bytes)+
                                      " bytes, available budget "+std::to_string(available)+
                                      " bytes (full plan "+std::to_string(full)+")");
+        // Keep the same activation retention as the compact FP32 plan.
+        // Append the frozen fragments only when the selected tape fits
+        // alongside them. A tight limit leaves the FP32 schedule intact.
+        const size_t extra=tc64 ? size_t(p->count-2)*sizeof(Body64Weights) : 0;
+        bool pack64=tc64 && *bytes<=target && extra<=target-*bytes;
+        if(pack64) *bytes+=extra;
         auto allocation=cudaMalloc(&engine->workspace,*bytes);
+        if(allocation==cudaErrorMemoryAllocation && pack64) {
+            cudaGetLastError();
+            *bytes-=extra;
+            pack64=false;
+            allocation=cudaMalloc(&engine->workspace,*bytes);
+        }
         if(allocation==cudaErrorMemoryAllocation && can_recompute && run.retained!=1) {
             cudaGetLastError();
             *bytes=measure(1);
@@ -780,7 +917,16 @@ static const char *prepare_impl(const Potential* p, const Frame* f, int n, int e
         }
         check(allocation);
         if(kept) *kept=run.retained;
-        run.layout(static_cast<char*>(engine->workspace),n,e,p->width,p->count);
+        run.tensor_cores=allow_tc && p->width==32 && p->count>2 && run.compact &&
+                         body32_tc_supported();
+        auto* base=static_cast<char*>(engine->workspace);
+        const size_t used=run.layout(base,n,e,p->width,p->count);
+        if(pack64) {
+            if(full_bytes) *full_bytes=full+extra;
+            run.weights64=reinterpret_cast<Body64Weights*>(base+used);
+            for(int l=1;l+1<p->count;l++)
+                pack_body64(run.weights64+(l-1),p->layers[l],p->layers[l+1],owner);
+        }
         const bool packed_matrices=run.matrices.enqueue(owner);
         if(!run.projection_weights.empty()) {
             for(int l=1;l+1<p->count;++l)
@@ -796,7 +942,7 @@ static const char *prepare_impl(const Potential* p, const Frame* f, int n, int e
                 pack_coefficients<<<blocks(count),B,0,owner>>>(radial.table,run.tables[l],count,p->width);
             }
         }
-        if(!run.projection_weights.empty() || packed_matrices || (run.packed && !prepacked)) {
+        if(pack64 || !run.projection_weights.empty() || packed_matrices || (run.packed && !prepacked)) {
             check(cudaGetLastError());
             check(cudaStreamSynchronize(owner));
         }
@@ -824,6 +970,15 @@ extern "C" const char *hotpp_prepare_sized(const Potential* p,const Frame* f,
         return "Incomplete double geometry";
     return prepare_impl(p,f,n,e,owner,result,bytes,static_cast<const ExactRadial*>(networks),
                         prepacked!=0,wide,limit,full_bytes,kept);
+}
+extern "C" const char *hotpp_prepare_sized_tc(const Potential* p,const Frame* f,
+                                    int n,int e,cudaStream_t owner,void** result,size_t* bytes,
+                                    Geometry64 wide,int prepacked,const void* networks,
+                                    size_t limit,size_t* full_bytes,int* kept) {
+    if(bool(wide.positions)!=bool(wide.offsets))
+        return "Incomplete double geometry";
+    return prepare_impl(p,f,n,e,owner,result,bytes,static_cast<const ExactRadial*>(networks),
+                        prepacked!=0,wide,limit,full_bytes,kept,true);
 }
 extern "C" const char *hotpp_prepare_exact(const Potential* p, const Frame* f, int n, int e,
                                     cudaStream_t owner, void **result, size_t *bytes,

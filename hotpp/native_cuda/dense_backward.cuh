@@ -52,9 +52,10 @@ __device__ __forceinline__ float reduce4(float x,float y,float z,float d,int lan
 
 // The direct path scatters each row as soon as it is ready. A warp sharing
 // x over several centers keeps the very same derivatives in registers.
-template<bool Grouped>
+template<bool Grouped,bool Sym=false>
 __device__ __forceinline__ float edge(const Features& x,Output dx,int j,int c,float4 u,
                                       const Compact& a,const Factors& f,Features* local=nullptr) {
+    static_assert(!Sym || Grouped);
     const size_t base=size_t(j)*C;
     const float s=x.s;
     const float* vec=x.v;
@@ -90,7 +91,7 @@ __device__ __forceinline__ float edge(const Features& x,Output dx,int j,int c,fl
         if constexpr(Grouped) {
             // Accumulate each product into the running sum with one rounding.
             #pragma unroll
-            for(int b=0;b<3;++b) df0=__fmaf_rn(a.z[k][b],row[b],df0);
+            for(int b=0;b<3;++b) if(!Sym || b>=k) df0=__fmaf_rn(a.z[k][b],row[b],df0);
             df1=__fmaf_rn(vec[k],wu,__fmaf_rn(a.o[k],q,df1));
         } else {
             df0+=dot3(a.z[k],row);
@@ -100,7 +101,13 @@ __device__ __forceinline__ float edge(const Features& x,Output dx,int j,int c,fl
         #pragma unroll
         for(int b=0;b<3;++b) {
             const float dt=f0*a.z[k][b]+dq*dir[b];
-            if constexpr(Grouped) local->t[k][b]=__fadd_rn(local->t[k][b],dt);
+            if constexpr(Sym) {
+                // The upper triangle stores a derivative with respect to
+                // both tied entries. Z is already folded, dq*u is not.
+                if(b>=k)
+                    local->t[k][b]=__fmaf_rn(dq,dir[b],__fmaf_rn(f0,a.z[k][b],local->t[k][b]));
+                else local->t[b][k]=__fmaf_rn(dq,dir[b],local->t[b][k]);
+            } else if constexpr(Grouped) local->t[k][b]=__fadd_rn(local->t[k][b],dt);
             else atomicAdd(dx.t+9*base+(3*k+b)*C+c,dt);
             if constexpr(Grouped) {
                 du[b]=__fmaf_rn(f1*vec[k],a.w[k][b],du[b]);
@@ -399,10 +406,15 @@ int configure_body_groups(int width,int n,int capacity) {
         return cudaFuncSetAttribute(kernel,cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     16*sizeof(SharedRow<64>));
     };
-    if(width==64) error=configure(grouped_vjp<64,16>);
+    if(width==64) {
+        error=configure(grouped_vjp<64,16>);
+        if(error==cudaSuccess) error=configure(grouped_vjp<64,16,false,true>);
+    }
     else {
         error=configure(grouped_vjp<32,16,true>);
         if(error==cudaSuccess) error=configure(grouped_vjp<32,16,false>);
+        if(error==cudaSuccess) error=configure(grouped_vjp<32,16,true,true>);
+        if(error==cudaSuccess) error=configure(grouped_vjp<32,16,false,true>);
     }
     if(error==cudaErrorInvalidValue || error==cudaErrorNotSupported) {
         cudaGetLastError();
@@ -415,7 +427,7 @@ int configure_body_groups(int width,int n,int capacity) {
 bool body64_backward(const Geometry& g, const Radial& r, const Layer& layer,
                   const float* const* x, const float* const* z,
                   const float* const* state, float* const* dx, cudaStream_t stream,
-                  const float4* packed,int group_size) {
+                  const float4* packed,int group_size,bool symmetric) {
     using namespace dense;
     if(g.c!=64 || (g.e<16*g.n && !g.points))return false;
     if(g.n<1 || g.e<0 || !r.table || r.origin<1 || r.scale<0 ||
@@ -440,7 +452,9 @@ bool body64_backward(const Geometry& g, const Radial& r, const Layer& layer,
     for(int a=0,count=1;a<3;++a,count*=3)
         if(cudaMemsetAsync(dx[a],0,sizeof(float)*size_t(g.n)*C*count,stream)!=cudaSuccess)
             throw std::runtime_error("Cannot initialize dense feature adjoints");
-    if(group_size==16)launch_group<C,16>(g,r,p,stream);
+    if(group_size==16 && symmetric) launch_group<C,16,false,true>(g,r,p,stream);
+    else if(group_size==8 && symmetric) launch_group<C,8,false,true>(g,r,p,stream);
+    else if(group_size==16)launch_group<C,16>(g,r,p,stream);
     else if(group_size==8)launch_group<C,8>(g,r,p,stream);
     else if(g.e<16*g.n)body_vjp<true,true><<<g.n,C,0,stream>>>(g,r,p);
     else if(g.points)pipelined_vjp<<<g.n,C,0,stream>>>(g,r,p);
