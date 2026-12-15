@@ -63,7 +63,8 @@ def test_prepared_cdq(optimized, self_interaction):
         torch.testing.assert_close(got, expected, atol=1e-11, rtol=1e-9)
 
 
-def test_grouped_cdq_force_loss_gradients():
+@pytest.mark.parametrize("mode", ["layout", "functional"])
+def test_grouped_cdq_force_loss_gradients(mode):
     props = ["energy", "forces", "virial", "stress"]
     loss = Loss({key: 1. for key in props})
     model = build("pme", CDQ)
@@ -71,7 +72,7 @@ def test_grouped_cdq_force_loss_gradients():
     solver.explicit_grid_size = None
     solver.grid_space.fill_(.7)
     reference = copy.deepcopy(model)
-    rt = TrainingRuntime(model, props, loss, mode="layout", long_range=True)
+    rt = TrainingRuntime(model, props, loss, mode=mode, long_range=True)
     data = _batch(props, False)
     truth = reference(fresh(data), props, True)
     Q = truth["quadrupole_p"]
@@ -80,6 +81,8 @@ def test_grouped_cdq_force_loss_gradients():
     loss.get_loss(truth).backward()
     actual, _ = rt(data)
     actual.backward()
+    for key in props:
+        torch.testing.assert_close(rt.last_predictions[key + "_p"], truth[key + "_p"], atol=1e-10, rtol=1e-8)
     assert len(rt.long_range[0].plan[1]) == 2
     for name, param in model.named_parameters():
         torch.testing.assert_close(param.grad, reference.get_parameter(name).grad, atol=1e-10, rtol=1e-8)
@@ -92,9 +95,6 @@ def test_cdq_rejects_unsupported_paths():
         build("pme", ("charge", "quadrupole"))
     with pytest.raises(ValueError, match="interpolation_order"):
         hessian_weights(torch.zeros(1), 4)
-    for mode in ("compile", "functional"):
-        with pytest.raises(ValueError, match="quadrupoles"):
-            TrainingRuntime(build("pme", CDQ), ["energy"], Loss(), mode=mode, long_range=True)
 
 
 @pytest.mark.skipif(os.environ.get("HOTPP_TEST_CUDA") != "1", reason="opt-in CUDA test")

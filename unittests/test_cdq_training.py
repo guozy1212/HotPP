@@ -1,0 +1,77 @@
+"""Full-graph compilation of CDQ training, including force-loss double backward."""
+import copy
+import os
+
+import pytest
+import torch
+
+from hotpp.entrypoints.train import get_model
+from hotpp.loss import Loss
+from hotpp.training import TrainingRuntime
+from hotpp.utils import EnvPara
+from unittests.test_long_range import configuration, environment, fresh
+from unittests.test_training_pme_element import _batch
+
+
+def make_cdq(method):
+    EnvPara.ELEMENT_MODE = "node_i"
+    config = configuration(method, ("charge", "dipole", "quadrupole"))
+    config["Model"].update(nEmbedding=16, nHidden=16, nLayer=2, eleMode="node_i")
+    config["Model"]["RadialLayer"]["nHidden"] = [16, 16]
+    model = get_model(config, [7, 31], .2, [-2., -3.], 1.7, 4.)
+    if method == "pme":
+        model.models["main"].lr_model.grid_space.fill_(.7)
+    return model
+
+
+def compare_steps(method, mode, device, dtype):
+    props = ["energy", "forces", "virial", "stress"]
+    model = make_cdq(method).to(device=device, dtype=dtype)
+    loss = Loss({prop: 1. for prop in props})
+    runtime = TrainingRuntime(model, props, loss, mode=mode, long_range=True)
+    opt = torch.optim.SGD(model.parameters(), lr=1e-5)
+    for change in (False, True):
+        batch = _batch(props, change)
+        # Keep spherical Ewald cutoffs away from shell crossings.
+        batch["cell"] *= 1.035
+        if change:
+            batch["cell"][1, 0, 1] += .23
+            batch["coordinate"][0, 0] += .018
+            for name in ("idx_i", "idx_j", "offset"):
+                batch[name] = batch[name][2:]
+        data = {k: v.to(device, dtype) if v.is_floating_point() else v.to(device)
+                for k, v in batch.items()}
+        reference = copy.deepcopy(model).double()
+        reference.zero_grad(set_to_none=True)
+        truth = {k: v.double() if v.is_floating_point() else v.clone() for k, v in fresh(data).items()}
+        reference(truth, props, True)
+        expected = loss.get_loss(truth)
+        expected.backward()
+        opt.zero_grad(set_to_none=True)
+        actual, _ = runtime(data)
+        actual.backward()
+        tol = dict(atol=2e-9, rtol=2e-8) if dtype == torch.float64 else dict(atol=3e-5, rtol=2e-4)
+        torch.testing.assert_close(actual.double(), expected, **tol)
+        for prop in props:
+            key = prop + "_p"
+            torch.testing.assert_close(runtime.last_predictions[key].double(), truth[key], **tol)
+        head = model.models['main'].readout_layer.layer_dict['quadrupole']
+        assert any(p.grad is not None and p.grad.abs().max() > 0 for p in head.parameters())
+        for name, p in model.named_parameters():
+            target = reference.get_parameter(name).grad
+            if target is None:
+                assert p.grad is None, name
+            else:
+                torch.testing.assert_close(p.grad.double(), target, **tol, msg=lambda msg: name + ": " + msg)
+        opt.step()
+
+
+@pytest.mark.parametrize("method", ["pme"])
+def test_functional_cdq(method):
+    compare_steps(method, "functional", "cpu", torch.float64)
+
+
+@pytest.mark.skipif(os.environ.get("HOTPP_TEST_CUDA") != "1", reason="opt-in CUDA compilation")
+@pytest.mark.parametrize("method", ["pme"])
+def test_compiled_cdq(method):
+    compare_steps(method, "compile", "cuda", torch.float32)

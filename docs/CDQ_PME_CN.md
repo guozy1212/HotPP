@@ -20,7 +20,9 @@ Train:
     cudaGraph: true
 ```
 
-普通训练可省略 `acceleration`。分组批处理可用 `mode: layout` 和 `longRange: true`，并关闭 `cudaGraph`。单卡 Flash 的通道、精度和录图条件见 [Flash 训练](TRAINING_FLASH_CN.md)。结构和网格分组频繁变化时，建议分别测试开启和关闭录图的耗时。当前拆分训练路径 `functional`、`compile` 只传递电荷和偶极，遇到四极矩会报错。
+普通训练可省略 `acceleration`。分组批处理可用 `mode: layout` 和 `longRange: true`，并关闭 `cudaGraph`。单卡 Flash 的通道、精度和录图条件见 [Flash 训练](TRAINING_FLASH_CN.md)。结构和网格分组频繁变化时，建议分别测试开启和关闭录图的耗时。
+
+要启用拆分编译训练，将上例中的 `acceleration` 换成 `{mode: compile, longRange: true, cudaGraph: false}`。第一遍网络输出电荷、偶极和去迹后的四极矩。PME 按网格分组求导，再按原子顺序合并各阶多极矩的能量导数。第二遍网络使用相同的去迹投影，将三项响应计入力和晶胞导数。`mode: functional` 使用同一求导逻辑，可用于编译前的数值对照。
 
 ## 约定
 

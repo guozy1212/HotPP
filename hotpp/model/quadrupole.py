@@ -2,6 +2,13 @@
 import torch
 
 
+def traceless(moment: torch.Tensor) -> torch.Tensor:
+    """Apply the same projection in both passes of split PME training."""
+    trace = moment.diagonal(dim1=-2, dim2=-1).sum(-1)
+    eye = torch.eye(3, device=moment.device, dtype=moment.dtype)
+    return moment - trace[:, None, None] * eye / 3
+
+
 def hessian_weights(x, order):
     if order != 7:
         raise ValueError("Quadrupole PME requires interpolation_order=7")

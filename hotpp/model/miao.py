@@ -21,6 +21,7 @@ from ..layer.equivalent import (
 from ..utils import EnvPara, find_distances, _scatter_add, res_add, TensorAggregateOP
 from .ewald import Ewald
 from .pme import DifferentiablePME
+from .quadrupole import traceless
 
 class UpdateNodeBlock(nn.Module):
     def __init__(
@@ -293,10 +294,7 @@ class MiaoNet(AtomicModule):
         if "quadrupole_p" in batch_data:
             batch_data.pop("quadrupole_p")
         if "quadrupole" in output_tensors:
-            moment = output_tensors["quadrupole"]
-            trace = moment.diagonal(dim1=-2, dim2=-1).sum(-1)
-            eye = torch.eye(3, device=moment.device, dtype=moment.dtype)
-            moment = moment - trace[:, None, None] * eye / 3
+            moment = traceless(output_tensors["quadrupole"])
             output_tensors["quadrupole"] = moment
             batch_data["quadrupole_p"] = moment
         if "charge_p" in batch_data:
