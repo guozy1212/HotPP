@@ -61,10 +61,11 @@ def fresh(data):
     return {key: value.detach().clone() for key, value in data.items()}
 
 
-@pytest.mark.parametrize("method,targets", [
-    (method, targets) for method in ("ewald", "pme")
-    for targets in (("charge",), ("dipole",), ("charge", "dipole"))
-] + [(method, ("charge", "dipole", "quadrupole")) for method in ("ewald", "pme")])
+@pytest.mark.parametrize("method", ["ewald", "pme"])
+@pytest.mark.parametrize("targets", [
+    targets for count in (1, 2, 3)
+    for targets in itertools.combinations(("charge", "dipole", "quadrupole"), count)
+])
 def test_model_energy_force_strain_training_and_roundtrip(method, targets):
     model, data = build(method, targets), batch()
     props = ["energy", "forces", "virial", "stress", "site_energy"]
@@ -225,7 +226,8 @@ def test_old_short_range_config_and_force_only():
         torch.testing.assert_close(pred["forces_p"], ref["forces_p"], atol=1e-12, rtol=1e-12)
 
 
-@pytest.mark.parametrize("method,targets", [("", ["charge"]), ("pme", []), ("invalid", ["charge"]), ("pme", ["quadrupole"])])
+@pytest.mark.parametrize("method,targets", [("", ["charge"]), ("pme", []), ("invalid", ["charge"]),
+                                           ("", ["quadrupole"]), ("pme", ["octupole"])])
 def test_invalid_configuration_fails_early(method, targets):
     with pytest.raises(ValueError):
         build(method, targets)

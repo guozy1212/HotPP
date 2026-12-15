@@ -248,12 +248,10 @@ class MiaoNet(AtomicModule):
                 )
         if lr_method not in (None, "", "ewald", "pme"):
             raise ValueError("lr_method must be empty, ewald or pme")
-        multipoles = "charge" in target_way or "dipole_pme" in target_way
+        multipoles = any(key in target_way for key in ("charge", "dipole_pme", "quadrupole"))
         if multipoles != bool(lr_method) or (multipoles and "site_energy" not in target_way):
             raise ValueError("Long-range energy requires multipole targets and an Ewald/PME method")
         self.lr_model = None
-        if "quadrupole" in target_way and ("charge" not in target_way or "dipole_pme" not in target_way):
-            raise ValueError("Quadrupoles require both charge and dipole")
         if lr_method == "ewald":
             self.lr_model = Ewald(
                     dl=1.0,

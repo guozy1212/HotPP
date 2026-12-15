@@ -13,9 +13,13 @@ from unittests.test_long_range import configuration, environment, fresh
 from unittests.test_training_pme_element import _batch
 
 
-def make_cdq(method, readout="none"):
+CDQ = ("charge", "dipole", "quadrupole")
+Q_TARGETS = [("quadrupole",), ("charge", "quadrupole"), ("dipole", "quadrupole"), CDQ]
+
+
+def make_cdq(method, readout="none", targets=CDQ):
     EnvPara.ELEMENT_MODE = "node_i" if readout == "none" else "none"
-    config = configuration(method, ("charge", "dipole", "quadrupole"))
+    config = configuration(method, targets)
     config["Model"].update(nEmbedding=16, nHidden=16, nLayer=2,
                            eleMode=EnvPara.ELEMENT_MODE, tensorReadout=readout)
     config["Model"]["RadialLayer"]["nHidden"] = [16, 16]
@@ -25,13 +29,13 @@ def make_cdq(method, readout="none"):
     return model
 
 
-def compare_steps(method, mode, device, dtype, readout="none"):
+def compare_steps(method, mode, device, dtype, readout="none", targets=CDQ, graph=False):
     props = ["energy", "forces", "virial", "stress"]
-    model = make_cdq(method, readout).to(device=device, dtype=dtype)
+    model = make_cdq(method, readout, targets).to(device=device, dtype=dtype)
     loss = Loss({prop: 1. for prop in props})
-    runtime = TrainingRuntime(model, props, loss, mode=mode, long_range=True)
+    runtime = TrainingRuntime(model, props, loss, mode=mode, long_range=True, cuda_graph=graph)
     opt = torch.optim.SGD(model.parameters(), lr=1e-5)
-    for change in (False, True):
+    for change in ((False, True, False) if graph else (False, True)):
         batch = _batch(props, change)
         # Keep spherical Ewald cutoffs away from shell crossings.
         batch["cell"] *= 1.035
@@ -46,6 +50,9 @@ def compare_steps(method, mode, device, dtype, readout="none"):
         reference.zero_grad(set_to_none=True)
         truth = {k: v.double() if v.is_floating_point() else v.clone() for k, v in fresh(data).items()}
         reference(truth, props, True)
+        assert ("charge_p" in truth) == ("charge" in targets)
+        assert ("dipole_pme_p" in truth) == ("dipole" in targets)
+        assert "quadrupole_p" in truth
         expected = loss.get_loss(truth)
         expected.backward()
         opt.zero_grad(set_to_none=True)
@@ -71,6 +78,8 @@ def compare_steps(method, mode, device, dtype, readout="none"):
             else:
                 torch.testing.assert_close(p.grad.double(), target, **tol, msg=lambda msg: name + ": " + msg)
         opt.step()
+    if graph:
+        assert runtime.graph.replays == 2
 
 
 @pytest.mark.parametrize("method", ["pme", "ewald"])
@@ -79,16 +88,26 @@ def test_functional_cdq(method, readout):
     compare_steps(method, "functional", "cpu", torch.float64, readout)
 
 
+@pytest.mark.parametrize("method", ["pme", "ewald"])
+@pytest.mark.parametrize("mode", ["layout", "functional"])
+@pytest.mark.parametrize("targets", Q_TARGETS[:-1], ids=["Q", "CQ", "DQ"])
+def test_optional_multipoles(method, mode, targets):
+    compare_steps(method, mode, "cpu", torch.float64, targets=targets)
+
+
 def test_layout_ewald_cdq():
     compare_steps("ewald", "layout", "cpu", torch.float64)
 
 
 @pytest.mark.skipif(os.environ.get("HOTPP_TEST_CUDA") != "1", reason="opt-in CUDA test")
-def test_flash_ewald_cdq():
-    compare_steps("ewald", "flash", "cuda", torch.float32)
+@pytest.mark.parametrize("method", ["pme", "ewald"])
+@pytest.mark.parametrize("targets", Q_TARGETS, ids=["Q", "CQ", "DQ", "CDQ"])
+def test_flash_quadrupole(method, targets):
+    compare_steps(method, "flash", "cuda", torch.float32, targets=targets, graph=method == "pme")
 
 
 @pytest.mark.skipif(os.environ.get("HOTPP_TEST_CUDA") != "1", reason="opt-in CUDA compilation")
 @pytest.mark.parametrize("method", ["pme", "ewald"])
-def test_compiled_cdq(method):
-    compare_steps(method, "compile", "cuda", torch.float32)
+@pytest.mark.parametrize("targets", Q_TARGETS, ids=["Q", "CQ", "DQ", "CDQ"])
+def test_compiled_quadrupole(method, targets):
+    compare_steps(method, "compile", "cuda", torch.float32, targets=targets)

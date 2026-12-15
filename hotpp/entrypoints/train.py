@@ -394,8 +394,6 @@ def get_model(p_dict, elements, mean, ground_energy, std, n_neighbor):
         raise ValueError("Model.longRange.method must be empty, ewald or pme")
     if any(prop not in ("charge", "dipole", "quadrupole") for prop in lr_targets):
         raise ValueError("Model.longRange.targetProp supports charge, dipole and quadrupole")
-    if "quadrupole" in lr_targets and not {"charge", "dipole"}.issubset(lr_targets):
-        raise ValueError("Quadrupoles require both charge and dipole")
     if bool(lr_targets) != bool(lr_method):
         raise ValueError("Long-range targets and method must be enabled together")
     if lr_method and (model_dict["net"] != "miao" or "site_energy" not in target_way):
