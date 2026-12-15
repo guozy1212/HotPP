@@ -694,6 +694,7 @@ class PreparedInference:
                     cell = cell @ padded["scaling"][0].detach()
                 self._lr_main.lr_model = prepare_long_range(
                     self._lr_source, cell, strain, self.optimize_long_range,
+                    cache_quadrupole="quadrupole" in self._lr_main.target_way,
                 )
                 self._lr_cell_key = cell_key
             with torch._dynamo.config.patch(

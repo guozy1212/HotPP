@@ -10,6 +10,7 @@ from ase import Atoms
 from hotpp.data.utils import AtomsDataset, atoms_collate_fn
 from hotpp.entrypoints.train import DefaultPara, get_model
 from hotpp.inference import _make_inference_variant
+from hotpp.long_range_inference import PreparedEwald
 from hotpp.model import Ewald, DifferentiablePME, GroundEnergy, MultiAtomicModule
 from hotpp.utils import EnvPara
 
@@ -63,7 +64,7 @@ def fresh(data):
 @pytest.mark.parametrize("method,targets", [
     (method, targets) for method in ("ewald", "pme")
     for targets in (("charge",), ("dipole",), ("charge", "dipole"))
-] + [("pme", ("charge", "dipole", "quadrupole"))])
+] + [(method, ("charge", "dipole", "quadrupole")) for method in ("ewald", "pme")])
 def test_model_energy_force_strain_training_and_roundtrip(method, targets):
     model, data = build(method, targets), batch()
     props = ["energy", "forces", "virial", "stress", "site_energy"]
@@ -143,10 +144,11 @@ def test_pme_matches_direct_reciprocal_ewald(targets):
         torch.testing.assert_close(actual_grad, expected_grad, atol=2e-7, rtol=2e-5)
 
 
-def test_ewald_half_shell_matches_independent_full_sum():
+@pytest.mark.parametrize("cdq,self_interaction", [(False, True), (True, True), (True, False)])
+def test_ewald_half_shell_matches_independent_full_sum(cdq, self_interaction):
     data = reciprocal_inputs(("charge", "dipole"))
     cell = data["cell"][0]
-    model = Ewald(dl=1., sigma=1.1, norm_factor=1., self_interaction=True)
+    model = Ewald(dl=1., sigma=1.1, norm_factor=1.7, self_interaction=self_interaction)
     # Enumerate a deliberately oversized full cube, independently of the half-shell builder.
     indices = torch.tensor(list(itertools.product(range(-12, 13), repeat=3)), dtype=torch.float64)
     wave = 2 * torch.pi * indices @ torch.linalg.inv(cell).T
@@ -154,10 +156,36 @@ def test_ewald_half_shell_matches_independent_full_sum():
     mask = (k2 > 0) & (k2 <= (2 * torch.pi)**2)
     wave, k2 = wave[mask], k2[mask]
     phase = torch.exp(1j * (data["coordinate"] @ wave.T))
-    structure = ((data["charge_p"][:, None] + 1j * (data["dipole_pme_p"] @ wave.T)) * phase).sum(0)
+    q, d = data["charge_p"].requires_grad_(), data["dipole_pme_p"].requires_grad_()
+    inputs = [data["coordinate"], q, d]
+    amplitude = q[:, None] + 1j * (d @ wave.T)
+    correction = q.square().sum() + d.square().sum() / (3 * 1.1**2)
+    if cdq:
+        Q = .2 * torch.randn(4, 3, 3, dtype=cell.dtype)
+        Q -= Q.diagonal(dim1=-2, dim2=-1).sum(-1)[:, None, None] * torch.eye(3) / 3
+        data["quadrupole_p"] = Q.requires_grad_()
+        inputs.append(Q)
+        amplitude = amplitude - .5 * ((wave @ Q) * wave).sum(-1)
+        correction = correction + Q.square().sum() / (10 * 1.1**4)
+    structure = (amplitude * phase).sum(0)
     expected = (structure.abs().square() * torch.exp(-1.1**2 * k2 / 2) / k2).sum() / cell.det().abs()
-    expected -= (data["charge_p"].square().sum() + data["dipole_pme_p"].square().sum() / (3 * 1.1**2)) / (1.1 * (2 * torch.pi)**1.5)
-    torch.testing.assert_close(model(data)[0], expected, atol=1e-12, rtol=1e-12)
+    if self_interaction:
+        expected = expected - correction / (1.1 * (2 * torch.pi)**1.5)
+    expected = 1.7 * expected
+    gradients = torch.autograd.grad(expected, inputs + [data["cell"]])
+
+    def check(solver, strain):
+        actual = solver(data)[0]
+        torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
+        tensors = inputs + [data["cell"]] if strain else inputs
+        for got, ref in zip(torch.autograd.grad(actual, tensors), gradients):
+            torch.testing.assert_close(got, ref, atol=1e-11, rtol=1e-10)
+
+    check(model, True)
+    for strain, optimized in itertools.product((False, True), repeat=2):
+        prepared = PreparedEwald(model, cell.detach(), strain, optimized, cache_quadrupole=cdq)
+        assert (prepared.products is not None) == (cdq and not strain)
+        check(prepared, strain)
 
 
 @pytest.mark.parametrize("method", ["ewald", "pme"])

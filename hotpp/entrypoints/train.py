@@ -394,12 +394,8 @@ def get_model(p_dict, elements, mean, ground_energy, std, n_neighbor):
         raise ValueError("Model.longRange.method must be empty, ewald or pme")
     if any(prop not in ("charge", "dipole", "quadrupole") for prop in lr_targets):
         raise ValueError("Model.longRange.targetProp supports charge, dipole and quadrupole")
-    if "quadrupole" in lr_targets and (
-        lr_method != "pme" or not {"charge", "dipole"}.issubset(lr_targets)
-    ):
-        raise ValueError("Quadrupoles require PME with both charge and dipole")
-    if "quadrupole" in lr_targets and model_dict.get("tensorReadout", "none") != "none":
-        raise ValueError("CDQ-PME requires tensorReadout=none")
+    if "quadrupole" in lr_targets and not {"charge", "dipole"}.issubset(lr_targets):
+        raise ValueError("Quadrupoles require both charge and dipole")
     if bool(lr_targets) != bool(lr_method):
         raise ValueError("Long-range targets and method must be enabled together")
     if lr_method and (model_dict["net"] != "miao" or "site_energy" not in target_way):
@@ -440,7 +436,7 @@ def get_model(p_dict, elements, mean, ground_energy, std, n_neighbor):
     if tensor_readout == "none":
         max_out_way[-1] = max(target_way.values())
     elif (model_dict["net"] != "miao" or "site_energy" not in target_way
-          or any(key not in ("site_energy", "charge", "dipole_pme") for key in target_way)
+          or any(key not in ("site_energy", "charge", "dipole_pme", "quadrupole") for key in target_way)
           or max_out_way[-1] != 2 or max_r_way[-1] < 2):
         raise ValueError("Tensor readout requires ordinary miao energy/forces/virial, maxOutWay=2 and final maxRWay>=2")
     output_dim = expand_para(model_dict["nHidden"], model_dict["nLayer"])

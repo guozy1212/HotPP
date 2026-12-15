@@ -89,8 +89,8 @@ def test_grouped_cdq_force_loss_gradients(mode):
 
 
 def test_cdq_rejects_unsupported_paths():
-    with pytest.raises(ValueError, match="PME"):
-        build("ewald", CDQ)
+    with pytest.raises(ValueError, match="both charge and dipole"):
+        build("ewald", ("dipole", "quadrupole"))
     with pytest.raises(ValueError, match="both charge and dipole"):
         build("pme", ("charge", "quadrupole"))
     with pytest.raises(ValueError, match="interpolation_order"):
@@ -98,8 +98,9 @@ def test_cdq_rejects_unsupported_paths():
 
 
 @pytest.mark.skipif(os.environ.get("HOTPP_TEST_CUDA") != "1", reason="opt-in CUDA test")
-def test_cdq_replay():
-    model = build("pme", CDQ).cuda().eval().requires_grad_(False)
+@pytest.mark.parametrize("method", ["pme", "ewald"])
+def test_cdq_replay(method):
+    model = build(method, CDQ).cuda().eval().requires_grad_(False)
     model.register_buffer("cutoff", torch.tensor(3.6, device="cuda"))
     engine = PreparedInference(model, compile_model=False, staged_inputs=True,
                                static_input_keys=("cell", "scaling"))

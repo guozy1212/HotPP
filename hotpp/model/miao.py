@@ -230,7 +230,7 @@ class MiaoNet(AtomicModule):
             )
         else:
             if ("site_energy" not in target_way or
-                    any(key not in ("site_energy", "charge", "dipole_pme") for key in target_way)
+                    any(key not in ("site_energy", "charge", "dipole_pme", "quadrupole") for key in target_way)
                     or max_out_way[-1] != 2):
                 raise ValueError("Tensor readout requires energy targets and final max_out_way=2")
             if tensor_readout == "dpa4c":
@@ -252,10 +252,8 @@ class MiaoNet(AtomicModule):
         if multipoles != bool(lr_method) or (multipoles and "site_energy" not in target_way):
             raise ValueError("Long-range energy requires multipole targets and an Ewald/PME method")
         self.lr_model = None
-        if "quadrupole" in target_way and (
-            lr_method != "pme" or "charge" not in target_way or "dipole_pme" not in target_way
-        ):
-            raise ValueError("Quadrupoles require PME with both charge and dipole")
+        if "quadrupole" in target_way and ("charge" not in target_way or "dipole_pme" not in target_way):
+            raise ValueError("Quadrupoles require both charge and dipole")
         if lr_method == "ewald":
             self.lr_model = Ewald(
                     dl=1.0,

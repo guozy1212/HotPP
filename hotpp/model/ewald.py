@@ -6,6 +6,8 @@
 import torch
 import torch.nn as nn
 
+from . import quadrupole
+
 
 class Ewald(nn.Module):
     def __init__(
@@ -116,6 +118,12 @@ class Ewald(nn.Module):
         dipole_part, dipole_self = self._compute_dipole_structure(batch_data, atom_slice, wave_vectors, phase)
         structure = charge_part + dipole_part
         self_energy = charge_self + dipole_self
+        if "quadrupole_p" in batch_data:
+            Q = batch_data["quadrupole_p"][atom_slice]
+            projection = torch.einsum("ka,nab,kb->nk", wave_vectors, Q, wave_vectors)
+            structure = structure - .5 * (projection * phase).sum(0)
+            if self.self_interaction:
+                self_energy = self_energy + quadrupole.ewald_self_energy(Q.square().sum(), self.sigma)
         return structure, self_energy
 
     def _reciprocal_energy_for_structure(self, batch_data, atom_slice, cell, positions):

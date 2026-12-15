@@ -203,12 +203,21 @@ class BatchedLongRange(nn.Module):
         cosine, sine = phase.cos(), phase.sin()
         real, imag = torch.zeros_like(k2), torch.zeros_like(k2)
         self_energy = torch.zeros_like(volume,dtype=torch.float64)
-        if q is not None:
-            qp = pad(q)
-            real = (qp[:,:,None]*cosine).sum(1)
-            imag = (qp[:,:,None]*sine).sum(1)
-            if self.source.self_interaction:
-                self_energy = self_energy-qp.square().sum(1,dtype=torch.float64)/(self.source.sigma*(2*torch.pi)**1.5)
+        if q is not None or Q is not None:
+            amplitude = 0.
+            if q is not None:
+                qp = pad(q)
+                amplitude = qp[:, :, None]
+                if self.source.self_interaction:
+                    self_energy = self_energy-qp.square().sum(1,dtype=torch.float64)/(self.source.sigma*(2*torch.pi)**1.5)
+            if Q is not None:
+                moments = pad(Q)
+                amplitude = amplitude + quadrupole.ewald_amplitude(moments, quadrupole.wave_products(waves))
+                if self.source.self_interaction:
+                    norm = moments.square().sum((1, 2, 3), dtype=torch.float64)
+                    self_energy = self_energy + quadrupole.ewald_self_energy(norm, self.source.sigma)
+            real = (amplitude * cosine).sum(1)
+            imag = (amplitude * sine).sum(1)
         if d is not None:
             dp = pad(d)
             projection = torch.bmm(dp,waves.transpose(-2,-1))

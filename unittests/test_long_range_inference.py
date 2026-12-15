@@ -49,8 +49,9 @@ def test_prepared_kernel_energy_and_derivatives(method, targets, optimized):
 
 
 @pytest.mark.parametrize("method", ["ewald", "pme"])
-def test_dpa4c_multipole_readout_training_and_inference(method):
-    model, data = build(method), batch()
+@pytest.mark.parametrize("targets", [("charge", "dipole"), ("charge", "dipole", "quadrupole")])
+def test_dpa4c_multipole_readout_training_and_inference(method, targets):
+    model, data = build(method, targets), batch()
     assert len(model.models["main"].en_equivalent_blocks) == 1
     props = ["energy", "forces", "virial", "stress"]
     expected = model(fresh(data), props, False)
@@ -71,10 +72,14 @@ def test_dpa4c_multipole_readout_training_and_inference(method):
 
 
 @pytest.mark.skipif(os.environ.get("HOTPP_TEST_CUDA") != "1", reason="opt-in idle GPU test")
-@pytest.mark.parametrize("method", ["ewald", "pme"])
+@pytest.mark.parametrize("method,targets", [
+    ("ewald", ("charge", "dipole")),
+    ("pme", ("charge", "dipole")),
+    ("ewald", ("charge", "dipole", "quadrupole")),
+])
 @pytest.mark.parametrize("compile_model,optimize_long_range", [(False, False), (False, True), (True, True)])
-def test_cuda_long_range_replay_and_cell_recapture(method, compile_model, optimize_long_range):
-    model = build(method).cuda().eval().requires_grad_(False)
+def test_cuda_long_range_replay_and_cell_recapture(method, targets, compile_model, optimize_long_range):
+    model = build(method, targets).cuda().eval().requires_grad_(False)
     data = {key: value.cuda() for key, value in batch().items()
             if not (key.endswith("_t") or key.endswith("_weight"))}
     props = ["energy", "forces", "virial", "stress"]

@@ -1,4 +1,4 @@
-"""Trace-free Cartesian quadrupoles in the PME charge density."""
+"""Trace-free Cartesian quadrupoles for reciprocal Ewald and PME."""
 import torch
 
 
@@ -7,6 +7,26 @@ def traceless(moment: torch.Tensor) -> torch.Tensor:
     trace = moment.diagonal(dim1=-2, dim2=-1).sum(-1)
     eye = torch.eye(3, device=moment.device, dtype=moment.dtype)
     return moment - trace[:, None, None] * eye / 3
+
+
+def wave_products(waves):
+    """Six independent entries of k k^T, shaped [..., 6, n_waves]."""
+    x, y, z = waves.unbind(-1)
+    return torch.stack((x*x, y*y, z*z, x*y, x*z, y*z), dim=-2)
+
+
+def ewald_amplitude(Q, products):
+    """Real contribution -1/2 k^T Q k without an atom x wave x 3 x 3 array."""
+    x, y, z = Q.unbind(-2)
+    packed = torch.stack((x[..., 0], y[..., 1], z[..., 2],
+                          x[..., 1] + y[..., 0], x[..., 2] + z[..., 0],
+                          y[..., 2] + z[..., 1]), dim=-1)
+    return (-.5 * packed) @ products
+
+
+def ewald_self_energy(norm_squared, sigma):
+    # Match the CDQ convention used by PME, including the antisymmetric part.
+    return -norm_squared / (10 * sigma**5 * (2 * torch.pi)**1.5)
 
 
 def hessian_weights(x, order):

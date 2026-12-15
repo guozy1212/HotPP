@@ -225,7 +225,15 @@ class TrainingRuntime:
             self.kernel = TrainingLoss(predictions, loss_calculator)
             if mode == "compile":
                 _compiler_source_location_compat()
-                self.kernel = torch.compile(self.kernel, dynamic=True, fullgraph=True, mode=compile_mode)
+                if long_range and "quadrupole" in main.target_way:
+                    # As in split PME, keep the loss on materialized predictions.
+                    # Fusing per-atom normalization and subtraction can change
+                    # small FP32 residuals for large absolute energies.
+                    self.kernel.predictions = torch.compile(
+                        predictions, dynamic=True, fullgraph=True, mode=compile_mode
+                    )
+                else:
+                    self.kernel = torch.compile(self.kernel, dynamic=True, fullgraph=True, mode=compile_mode)
 
     def __call__(self, batch):
         if self.mode == "flash" and (torch.is_autocast_enabled() or

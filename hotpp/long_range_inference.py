@@ -40,7 +40,7 @@ def inverse_volume(cell):
 
 
 class PreparedEwald(nn.Module):
-    def __init__(self, source, cell, strain=False, optimized=True):
+    def __init__(self, source, cell, strain=False, optimized=True, cache_quadrupole=False):
         super().__init__()
         if source.exponent != 1:
             raise ValueError("Prepared Ewald requires exponent=1")
@@ -57,6 +57,8 @@ class PreparedEwald(nn.Module):
         self.register_buffer("indices", indices[keep])
         waves = waves[keep]
         self.register_buffer("waves", waves)
+        products = quadrupole.wave_products(waves) if cache_quadrupole and not strain else None
+        self.register_buffer("products", products)
         self.register_buffer("kernel", self._kernel(waves, cell.det().abs()))
 
     def _kernel(self, waves, volume):
@@ -74,12 +76,19 @@ class PreparedEwald(nn.Module):
         self_energy = positions.new_zeros(())
         q = batch.get("charge_p")
         d = batch.get("dipole_pme_p")
+        Q = batch.get("quadrupole_p")
+        amplitude = q[:, None] if q is not None else None
+        if Q is not None:
+            # Strain requires the derivative of k^T Q k through the live cell.
+            products = self.products if self.products is not None else quadrupole.wave_products(waves)
+            correction = quadrupole.ewald_amplitude(Q, products)
+            amplitude = correction if amplitude is None else amplitude + correction
         if self.optimized:
             cosine, sine = torch.cos(phase), torch.sin(phase)
             real, imag = torch.zeros_like(phase[0]), torch.zeros_like(phase[0])
-            if q is not None:
-                real = structure_sum(q[:, None] * cosine)
-                imag = structure_sum(q[:, None] * sine)
+            if amplitude is not None:
+                real = structure_sum(amplitude * cosine)
+                imag = structure_sum(amplitude * sine)
             if d is not None:
                 projection = project_three(d, waves)
                 real = real - structure_sum(projection * sine)
@@ -88,8 +97,8 @@ class PreparedEwald(nn.Module):
         else:
             factor = torch.exp(1j * phase)
             structure = torch.zeros_like(factor[0])
-            if q is not None:
-                structure = structure + (q[:, None] * factor).sum(0)
+            if amplitude is not None:
+                structure = structure + (amplitude * factor).sum(0)
             if d is not None:
                 structure = structure + 1j * ((d @ waves.T) * factor).sum(0)
             structure_sq = structure.abs().square()
@@ -98,6 +107,8 @@ class PreparedEwald(nn.Module):
                 self_energy = self_energy - native_sum(q.square()) / (self.sigma * (2 * torch.pi)**1.5)
             if d is not None:
                 self_energy = self_energy - native_sum(d.square()) / (3 * self.sigma**3 * (2 * torch.pi)**1.5)
+            if Q is not None:
+                self_energy = self_energy + quadrupole.ewald_self_energy(native_sum(Q.square()), self.sigma)
         energy = native_sum(kernel * structure_sq) + self_energy
         return (energy * self.norm_factor).reshape(1)
 
@@ -212,12 +223,12 @@ class PreparedPME(nn.Module):
         return (energy * self.norm_factor).reshape(1)
 
 
-def prepare_long_range(source, cell, strain=False, optimized=True):
+def prepare_long_range(source, cell, strain=False, optimized=True, cache_quadrupole=False):
     cell = cell.detach()
     if cell.shape != (3, 3) or not torch.isfinite(cell).all() or abs(cell.det().item()) < 1e-12:
         raise ValueError("Long-range inference requires a finite nonsingular 3x3 periodic cell")
     if type(source) is Ewald:
-        return PreparedEwald(source, cell, strain, optimized)
+        return PreparedEwald(source, cell, strain, optimized, cache_quadrupole)
     if type(source) is DifferentiablePME:
         return PreparedPME(source, cell, strain, optimized)
     raise TypeError("Only Ewald and DifferentiablePME long-range modules are supported")

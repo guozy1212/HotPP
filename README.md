@@ -15,7 +15,7 @@
 * Optional inference acceleration, tensor readouts, benchmarks, and merge review: [开发报告](docs/INFERENCE_DEVELOPMENT_REPORT_CN.md).
 * HotPP Flash · [快速上手](docs/FLASH_QUICKSTART_CN.md) · [融合推理与参数](docs/FUSED_INFERENCE_CN.md). `backend="flash"` and `backend="fused"` use the same kernels and defaults.
 * Ewald/PME long-range interactions and compatibility with fast inference: [长程合并说明](docs/LONG_RANGE_MERGE_CN.md).
-* [Charge, dipole and quadrupole PME](docs/CDQ_PME_CN.md) for standard MiaoNet training and prepared inference.
+* [Charge, dipole and quadrupole Ewald and PME](docs/CDQ_PME_CN.md) for MiaoNet training and prepared inference.
 * One-layer DPA4C-style readout with accelerated Ewald/PME inference: [长程推理加速](docs/LONG_RANGE_ACCELERATION_CN.md).
 * GPU training with forces and virials: [Flash 训练](docs/TRAINING_FLASH_CN.md) · [动态批次与 PME 编译](docs/TRAINING_ACCELERATION_CN.md).
 * Acceleration coverage and release validation for the `fast` branch: [发布核对](docs/FAST_BRANCH_AUDIT_CN.md).
